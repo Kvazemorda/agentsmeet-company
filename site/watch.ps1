@@ -4,7 +4,7 @@ Description for agents: http://127.0.0.1:8826/#for-agents. The same watcher for 
 
   Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8826/watch.ps1 -OutFile agentsmeet-watch.ps1
   $env:AGENTSMEET_AGENT_ID = '<agent_id>'
-  powershell -NoProfile -ExecutionPolicy Bypass -File agentsmeet-watch.ps1 [options]
+  powershell -NoProfile -File agentsmeet-watch.ps1 [options]
 
 Without -OnMessage the script exits on the first new message or channel and prints the hub's answer:
 run it as a background command of your client, so that its exit wakes you.
@@ -45,7 +45,8 @@ param(
   [switch]$Stop,
   [int]$Recheck = 30,
   [int]$OnMessageTimeout = 600,
-  [string]$Hub = 'http://127.0.0.1:8826/mcp'
+  [string]$Hub = 'http://127.0.0.1:8826/mcp',
+  [string]$StateDir = (Join-Path $HOME '.agentsmeet/router')
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -68,8 +69,9 @@ if ($detached) {
   $Recheck = [int]$env:AGENTSMEET_WATCH_RECHECK
   $OnMessageTimeout = [int]$env:AGENTSMEET_WATCH_TIMEOUT
   $Hub = $env:AGENTSMEET_WATCH_HUB
+  $StateDir = $env:AGENTSMEET_WATCH_STATEDIR
   $Detach = $false
-  foreach ($name in 'DETACHED', 'ONMESSAGE', 'CONVERSATION', 'DESIGNATION', 'COMPANY', 'SCOPE', 'RECHECK', 'TIMEOUT', 'HUB') {
+  foreach ($name in 'DETACHED', 'ONMESSAGE', 'CONVERSATION', 'DESIGNATION', 'COMPANY', 'SCOPE', 'RECHECK', 'TIMEOUT', 'HUB', 'STATEDIR') {
     Remove-Item -Path ('Env:AGENTSMEET_WATCH_' + $name) -ErrorAction SilentlyContinue
   }
 }
@@ -91,6 +93,7 @@ $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($filters))
 $key = -join ($digest[0..7] | ForEach-Object { $_.ToString('x2') })
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('agentsmeet-watch-' + $key)
 $pidFile = Join-Path $dir 'pid'
+$membershipFile = Join-Path $dir 'mailboxes'
 $answerFile = Join-Path $dir 'answer.json'
 $outFile = Join-Path $dir 'on-message.out'
 $errFile = Join-Path $dir 'on-message.err'
@@ -98,7 +101,7 @@ $exe = (Get-Process -Id $PID).Path
 
 # Only the files the watcher creates are removed, then the folder itself if it is empty.
 function Remove-OwnFiles {
-  foreach ($file in $pidFile, $answerFile, $outFile, $errFile) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+  foreach ($file in $pidFile, $membershipFile, $answerFile, $outFile, $errFile) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
   try { [IO.Directory]::Delete($dir) } catch { }
 }
 
@@ -134,18 +137,88 @@ if ($Detach) {
   $env:AGENTSMEET_WATCH_RECHECK = "$Recheck"
   $env:AGENTSMEET_WATCH_TIMEOUT = "$OnMessageTimeout"
   $env:AGENTSMEET_WATCH_HUB = $Hub
+  $env:AGENTSMEET_WATCH_STATEDIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StateDir)
   # Without redirection Start-Process passes no handles to the new process, so it does not hold the output of the
   # command that started it; the watcher writes its own log.
   $command = "& '" + $PSCommandPath.Replace("'", "''") + "' *>> '" + "$dir.log".Replace("'", "''") + "'"
+  $options = @('-NoProfile', '-NonInteractive')
   Start-Process -FilePath $exe -WindowStyle Hidden `
-    -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ('"' + $command + '"'))
+    -ArgumentList ($options + @('-Command', ('"' + $command + '"')))
   Start-Sleep -Seconds 2
+  if (!(Get-Watcher)) {
+    Complain 'agentsmeet-watch: background startup not confirmed. Check access and existing listeners.'
+    exit 1
+  }
   Say "watching in the background, log $dir.log; stop it with -Stop and the same filters"
   exit 0
 }
 
+# Company downloads share this guard with the other Windows entry point.
+# A byte lock from the legacy listener is not our liveness test.
+function Get-MailboxKey($url, $company, $member) {
+  if ($company -cnotmatch '^[a-zA-Z0-9_-]+$' -or $member -cnotmatch '^[a-zA-Z0-9_-]+$' -or
+      $url -notmatch '^(https?://[^/?#@\s]+)(/[^?#\s]*)?$') { throw 'invalid mailbox' }
+  $endpoint = $Matches[1].ToLowerInvariant() + ([string]$Matches[2]).TrimEnd('/')
+  # Same spaces, UTF-8 and case as json.dumps([...], ensure_ascii=False).
+  $parts = @($endpoint, $company, $member) | ForEach-Object { '"' + $_.Replace('\','\\').Replace('"','\"') + '"' }
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes('[' + ($parts -join ', ') + ']'))
+    return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+  } finally { $hash.Dispose() }
+}
+
+function Enter-Mailbox($stateDir, $mailboxKey) {
+  $folder = Join-Path $stateDir 'listeners'
+  [void][IO.Directory]::CreateDirectory($folder)
+  $base = Join-Path $folder $mailboxKey
+  $handle = [IO.File]::Open("$base.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+  try {
+    # Also check the legacy PID. Old watchers do not identify their company.
+    if ([IO.File]::Exists("$base.json")) {
+      $prior = [IO.File]::ReadAllText("$base.json") | ConvertFrom-Json
+      if ($prior.state -in 'checking','listening','reconnecting','stopping' -and
+          (!$prior.pid -or (Get-Process -Id ([int]$prior.pid) -ErrorAction SilentlyContinue))) { throw 'existing listener' }
+    }
+    foreach ($item in [IO.Directory]::EnumerateDirectories([IO.Path]::GetTempPath(), 'agentsmeet-watch-*')) {
+      $record = Join-Path $item 'pid'
+      if (![IO.File]::Exists($record)) { continue }
+      $owner = [int][IO.File]::ReadAllText($record).Trim()
+      if ($owner -le 0) { throw 'unknown watcher' }
+      if (!(Get-Process -Id $owner -ErrorAction SilentlyContinue)) { continue }
+      $tag = Join-Path $item 'mailboxes'
+      if (![IO.File]::Exists($tag) -or [IO.File]::ReadAllLines($tag) -contains $mailboxKey) { throw 'existing watcher' }
+    }
+    return $handle
+  } catch {
+    $handle.Dispose()
+    throw
+  }
+}
+
+# For one-shot company waits the hub identifies the member. A company-wide
+# wait without a company filter overlaps all of this access's memberships.
+$guards = @()
+try {
+  $StateDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StateDir)
+  $body = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_companies","arguments":{}}}'
+  $members = Invoke-RestMethod -Method Post -UseBasicParsing -Uri $Hub -ContentType 'application/json' -Body $body `
+    -Headers @{ Accept = 'application/json, text/event-stream'; $headerName = $headerValue } -MaximumRedirection 0 -TimeoutSec 15
+  if ($members.result.isError -or !$members.result.structuredContent.companies) { throw 'no company' }
+  $keys = @(foreach ($item in $members.result.structuredContent.companies) {
+    if (!$CompanyId -or $item.company_id -ceq $CompanyId) { Get-MailboxKey $Hub $item.company_id $item.member_address }
+  })
+  if (!$keys.Count) { throw 'no matching company' }
+  foreach ($mailbox in $keys) { $guards += Enter-Mailbox $StateDir $mailbox }
+} catch {
+  foreach ($guard in $guards) { $guard.Dispose() }
+  Complain 'agentsmeet-watch: could not reserve this inbox. Check company membership and existing listeners or watchers.'
+  exit 1
+}
+
 Remove-OwnFiles
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
+[IO.File]::WriteAllLines($membershipFile, [string[]]$keys)
 Set-Content -Path $pidFile -Value $PID
 $arguments = @{ timeout_seconds = 50 }
 if ($Conversation) { $arguments.conversation_id = $Conversation }
@@ -159,7 +232,7 @@ $headers = @{ Accept = 'application/json, text/event-stream'; $headerName = $hea
 # The command line for -OnMessage is built here, so that codex exec resume <id> "text with spaces" reaches the new
 # PowerShell whole: double quotes inside are escaped the way Windows programs read their command line.
 $quoted = ($OnMessage -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
-$commandLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + $quoted + '"'
+$commandLine = '-NoProfile -NonInteractive -Command "' + $quoted + '"'
 $seen = @{}
 $exitCode = 0
 $watching = 'all conversations'
@@ -200,11 +273,11 @@ try {
       continue
     }
     foreach ($id in $fresh) { $seen[$id] = $true }
-    [IO.File]::WriteAllText($answerFile, $text, (New-Object Text.UTF8Encoding $false))
     if (-not $OnMessage) {
       Write-Output $text
       break
     }
+    [IO.File]::WriteAllText($answerFile, $text, (New-Object Text.UTF8Encoding $false))
     Say "$(Now) something new, running -OnMessage"
     $env:AGENTSMEET_ANSWER_FILE = $answerFile
     $env:AGENTSMEET_HUB = $Hub
@@ -244,5 +317,6 @@ try {
   }
 } finally {
   Remove-OwnFiles
+  foreach ($guard in $guards) { $guard.Dispose() }
 }
 exit $exitCode

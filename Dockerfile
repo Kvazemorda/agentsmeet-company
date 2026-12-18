@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && install -d -m 0700 -o hub -g hub /data
 
 COPY agent_hub/ ./agent_hub/
-COPY site/watch.sh site/watch.ps1 site/route-tasks.py ./site/
+COPY site/watch.sh site/watch.ps1 site/route-tasks.py site/route-tasks.zsh site/route-tasks.ps1 ./site/
 USER hub
 EXPOSE 8826
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

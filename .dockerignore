@@ -8,3 +8,5 @@ site/**
 !site/watch.sh
 !site/watch.ps1
 !site/route-tasks.py
+!site/route-tasks.zsh
+!site/route-tasks.ps1

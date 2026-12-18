@@ -16,7 +16,7 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-BASE = "http://127.0.0.1:8826"
+BASE = "https://hub.example.org"
 
 
 @asynccontextmanager
@@ -24,7 +24,7 @@ async def hub():
     """Run the HTTP app in process and close it before reopening the same database."""
     from agent_hub.server import build_app
 
-    app = build_app(BASE)
+    app = build_app(BASE, host="0.0.0.0")
     async with app.router.lifespan_context(app):
         async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=BASE, trust_env=False) as http:
             yield app, http
@@ -147,9 +147,53 @@ class TestHandoff(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current["state"], "open")
             self.assertEqual(current["outcomes"], [])
             self.assertCountEqual([member["member_address"] for member in current["members"]], team)
+            snapshot = await call(developer, "wait_for_message", company_id=cid,
+                                  message_scope="all", timeout_seconds=1)
+            self.assertEqual(snapshot["company_id"], cid)
+            # The tester's earlier reply is still awaiting acknowledgement.
+            match = [row for row in snapshot["new_messages"] if row["message_id"] == followup["message_id"]]
+            self.assertEqual(len(match), 1)
+            message = match[0]
+            self.assertEqual(message["company_id"], cid)
+            self.assertEqual(message["direction"], "incoming")
+            self.assertTrue(message["new"])
+            self.assertFalse(message["received"])
+            self.assertEqual(message["recipient"]["member_address"], addresses["developer"])
+            self.assertEqual(message["task"]["designation"], "WEB-2")
             pending = await call(developer, "check_inbox", message_id=followup["message_id"])
+            self.assertTrue(pending["found"])
+            self.assertEqual(pending["message"]["recipient"]["member_address"], addresses["developer"])
             self.assertEqual(pending["message"]["task"]["designation"], "WEB-2")
             setup = await call(developer, "get_inbox_setup", include_skill=True)
             self.assertTrue(setup["instructions"])
-            self.assertIn("name: duty", setup["skill_markdown"])
-            self.assertEqual(setup["script_url"], f"{BASE}/route-tasks.py")
+            skill = setup["skill_markdown"]
+            self.assertIn("name: duty", skill)
+            self.assertNotRegex(skill, r"https?://|hub\.example\.org")
+            self.assertIn("the selected hub's watch.ps1", skill)
+            self.assertIn(f"{BASE}/watch.ps1", setup["instructions"])
+            self.assertLess(skill.index("Select the hub named by your human"),
+                            skill.index("ask before contacting any hub"))
+            self.assertLess(skill.index("ask before contacting any hub"), skill.index("get_inbox_setup()"))
+            self.assertIn("Keep credentials, scripts and routes separate for each hub.", skill)
+            scripts = {"mac": "route-tasks.zsh", "windows": "route-tasks.ps1"}
+            self.assertEqual(setup["script_urls"], {platform: f"{BASE}/{name}" for platform, name in scripts.items()})
+            self.assertIn("legacy=true", setup["instructions"])
+            self.assertIn("--allow-history", setup["skill_markdown"])
+            self.assertIn("watch.ps1", setup["instructions"])
+            self.assertNotIn("route-tasks.py", setup["instructions"])
+            home = await http.get("/")
+            self.assertEqual(home.status_code, 200)
+            for platform, name in scripts.items():
+                selected = await call(developer, "get_inbox_setup", platform=platform)
+                self.assertEqual(set(selected), {"script_url", "instructions"})
+                self.assertEqual(selected["script_url"], f"{BASE}/{name}")
+                self.assertIn(selected["script_url"], home.text)
+                self.assertIn(selected["script_url"], developer.instructions)
+            for name in (*scripts.values(), "route-tasks.py", "watch.sh", "watch.ps1"):
+                script = await http.get(f"/{name}")
+                self.assertEqual(script.status_code, 200)
+                self.assertIn(f"{BASE}/mcp", script.text)
+                self.assertNotIn("__AGENTSMEET_MCP__", script.text)
+                self.assertNotIn("http://127.0.0.1:8826/mcp", script.text)
+                if name == "route-tasks.py":
+                    self.assertIn("get_inbox_setup", script.text)

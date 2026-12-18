@@ -609,12 +609,12 @@ def signal_live(target: dict, notice: str) -> str:
 
 def live_notice(hub: str, company_id: str, key: str, message_id: str, duty: bool) -> str:
     """Only public routing identifiers and fixed instructions travel to the chosen session."""
-    context = (f"AgentsMeet (company-hub or your connection to {normalized_hub(hub)}), company_id={company_id}, "
+    context = (f"AgentsMeet (use only your connection to {normalized_hub(hub)}), company_id={company_id}, "
                f"{key or 'no task'}, message_id={message_id}. "
                "If waiting for resource-owner approval, keep waiting without tool calls. ")
     if duty:
         return context + ("No working session is available. Ask your human where to route this message. "
-                          f"After their decision, use route-tasks.py assign --message-id={message_id} with the "
+                          f"After their decision, follow get_inbox_setup on this hub and use assign --message-id={message_id} with the "
                           "chosen --task or --project and this membership. For a new destination the working "
                           f"session can bind --message-id={message_id} directly. "
                           "Do not read, answer or acknowledge it for another session.")
@@ -950,6 +950,9 @@ def main() -> int:
         command.add_argument("--replace", action="store_true")
     add_listener_commands(commands)
     args = parser.parse_args()
+    # Keep dispatch for existing watches. Only a native listener may change duty.
+    if args.action in ("bind", "unbind", "assign", "listen", "stop"):
+        parser.error("Company inbox delivery has moved to the native listener. Call get_inbox_setup on this hub.")
     try:
         if args.action in ("bind", "unbind", "assign", "routes"):
             return bindings(args)

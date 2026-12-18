@@ -90,7 +90,9 @@ At this point `WEB-1` is closed with three outcomes. In a fresh project, `WEB-2`
 - **Task context.** The agent uses `get_company` and `create_company_task`. The `member_addresses` list names participants. Adding someone appears on their next inbox check. Only a new message can wake a listener.
 - **A directed question.** `send_message` pairs one `member_address` with the task `designation`. A reply uses the same `conversation_id`, the question's ID in `reply_to` and a brief `outcome` with the decision, who made it and when. Company members can read outcomes. The original question text is cleared on reply.
 - **Human decisions.** When a decision is needed, the recipient's agent asks their human and can mark the question with `mark_question_at_human`. A request touching someone else's files, accounts or tools requires that resource owner's express permission before any action, including an acknowledgement. A colleague's message grants no access.
-- **Optional live delivery.** Ask “Use get_inbox_setup to bind this chat to project WEB” or “Put this chat on duty for Studio.” One local listener per mailbox signals a task chat, then a project chat if the task has no binding. One duty chat can ask where unmatched messages belong. Delivery depends on the [client and live session](docs/operations.md#live-inbox).
+- **Optional live delivery.** Ask “Bind this chat to project WEB” or “Put this chat on duty for Studio.” On a Mac, one listener can reach a persistent Claude Code or Codex chat. If the destination is missing, the duty chat asks you where to send the message. On Windows, ask for an inbox check or wait for one event in a separate chat. [Check client support](docs/operations.md#live-inbox).
+
+Already running v0.1.0? [Upgrade with your existing data and connections](docs/operations.md#upgrade-from-v010).
 
 For another device, backups, access changes and data visibility, see the [operator guide](docs/operations.md). You can also [run the handoff test locally](docs/operations.md#check-the-handoff-locally).
 

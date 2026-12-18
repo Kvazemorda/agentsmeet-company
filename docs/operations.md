@@ -35,7 +35,14 @@ hub.example.org {
 ```
 
 3. Preserve paths, query strings, HTTP methods, MCP headers and `X-Agent-Id`. Allow streaming and long-running MCP requests. Disable caching and exclude invitation query strings, headers and request bodies from logs and traces.
-4. Run `docker compose up -d --build`. Open the HTTPS homepage from a colleague's network. Confirm it names your host for `/mcp` and `/route-tasks.py`. Update saved client URLs to this same hub, keep existing credentials and check `list_companies`. Refresh downloaded listener scripts and bindings after an address change.
+4. Run `docker compose up -d --build`. Open the HTTPS homepage from a colleague's network. Confirm it names your host for `/mcp`, `/route-tasks.zsh` and `/route-tasks.ps1`. Update saved client URLs to this same hub, keep existing credentials and check `list_companies`. Refresh downloaded listener scripts and bindings after an address change.
+
+## Upgrade from v0.1.0
+
+1. [Back up the volume](#visibility-and-backups). Keep the same `.env`, Compose project name and data volume. Put the v0.2.0 files in your deployment directory. The database schema is unchanged.
+2. Run `docker compose up -d --build` and `docker compose ps`. Reconnect an existing client to the same address. Ask it to call `list_companies` and read a known task. You need no new registration or invitation.
+3. Refresh the client's MCP tool list. The server upgrade leaves local scripts and skills in place. Ask the agent to fetch the new instructions from this hub. Integrations that read `script_url` must specify `platform="mac"` or `platform="windows"`. Without a platform, `get_inbox_setup` returns both addresses in `script_urls`.
+4. Have the agent check `status` and `routes` before changing delivery. If `legacy=true` or an older watcher owns the mailbox, keep it running until you choose to switch. Use its original client and saved script to stop that specific listener, verify that it stopped, then ask for setup in the selected chat. Check your task and project bindings. Previously downloaded scripts can miss an active listener. Avoid running two versions for the same mailbox.
 
 ## Invitations and additional clients
 
@@ -54,16 +61,19 @@ Manual use works with `check_inbox`. Live delivery is optional. Ask in the chat 
 
 > Put this chat on duty for Studio. Ask me where to send unmatched messages. Leave my project and task chats in place.
 
-The agent gets `get_inbox_setup` from your hub, checks the supplied Python 3 script and verifies the native session ID and live endpoint. The listener runs outside the chat with credentials from a secret manager. Use one listener and at most one duty session per mailbox (hub, company and member address). Recheck bindings after a client restart.
+The agent uses `get_inbox_setup` to get the appropriate script directly from your hub and checks the embedded MCP address. The two new scripts use the operating system's shell and require no local Python. The agent asks for permission to check new records in this session to confirm deliveries. The listener runs outside the chat with credentials from a secret manager.
 
-| Client | Required for live delivery |
+| Client | Options in this release |
 | --- | --- |
-| Claude Code | A live session on Unix with `CLAUDE_CODE_SESSION_ID` and a usable `CLAUDE_CODE_MESSAGING_SOCKET`. |
-| Codex | `CODEX_THREAD_ID` and `codex queue` connected via `--remote unix:///path/to/socket` to the same local app-server as the conversation. |
+| Claude Code on Mac | Use a persistent terminal with `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_MESSAGING_SOCKET`. A session whose process exits after each turn cannot take duty. |
+| Codex on Mac | Use `CODEX_THREAD_ID` and `codex queue` with `--remote unix:///path/to/socket` on the conversation's own persistent app-server. A single `codex exec` process or a sandbox unable to reach that socket cannot provide this channel. |
+| Windows PowerShell | Direct delivery to a live chat is unavailable. Keep the existing duty chat. Ask for a manual check or, on a free mailbox, one `watch.ps1` wait in a separate chat. That chat stays busy until the script returns the hub response. |
 
-A task binding takes priority over a project binding. A direct signal carries a message ID. The work chat retrieves just that message with `check_inbox(message_id=...)`. With no matching route, the duty chat asks where to send that one signal, leaving the message unread. Without a destination, it waits. An unavailable chat never justifies sending to an arbitrary one. Separate invitation-only private channels are outside this listener.
+On a Mac, use one listener and at most one duty conversation per mailbox on this computer. A mailbox combines the hub address, company and member address. An explicit request and confirmation in the system dialog are required to replace or remove the duty chat or stop shared delivery. Ask for a status check after restarting your client.
 
-A socket or queued signal doesn't prove delivery. If the client cannot verify its address, use manual inbox checks. Desktop alerts depend on the client and your permission.
+The listener checks the task binding first and uses the project if the task has no binding. A work chat gets the message ID and retrieves it with `check_inbox(message_id=...)`. If delivery cannot start, the duty chat asks where to send it and leaves it unread. Once asked, the listener waits for your choice even if the destination returns. A confirmed read closes the routing question. This version asks the routing question in Russian, including a short reference number. Private channels stay separate.
+
+The listener holds uncertain deliveries to avoid duplicates. If delivery fails it attempts one local warning per outage, with no message content. Desktop alerts depend on system settings. A client may require a visible reply or show another banner after a handoff.
 
 **Optional shortcut.** Ask “Install the duty skill from this hub for this client.” The agent requests `get_inbox_setup(include_skill=true)` and installs `skill_markdown` as `duty/SKILL.md` without overwriting an existing skill. Installation alone leaves duty off. Invoke `/duty` in Claude Code or `$duty` in Codex to put the current conversation on duty.
 

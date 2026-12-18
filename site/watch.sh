@@ -35,7 +35,7 @@
 # The script only waits: it does not reply, acknowledge or change anything in the hub.
 # It removes only the files it creates and then its empty folder.
 
-hub=http://127.0.0.1:8826/mcp
+hub='http://127.0.0.1:8826/mcp'
 conversation=
 designation=
 company_id=
@@ -82,7 +82,7 @@ running() { [ -f "$dir/pid" ] && kill -0 "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/
 # Only the files the watcher creates are removed, then the folder itself if it is empty. Earlier versions kept the
 # access in the header file; it is removed too if one of them left it behind.
 remove_own() {
-  for f in pid header seen seen.new last status curl.err answer.json timed-out; do rm -f "$dir/$f"; done
+  for f in pid mailboxes header seen seen.new last status curl.err answer.json timed-out; do rm -f "$dir/$f"; done
   rmdir "$dir" 2>/dev/null
 }
 
@@ -103,6 +103,7 @@ if [ "$detach" = 1 ] && [ -z "${AGENTSMEET_WATCH_DETACHED:-}" ]; then
     nohup sh "$0" "$@" >"$dir.log" 2>&1 </dev/null &
   fi
   sleep 1
+  if ! running; then echo "agentsmeet-watch: startup not confirmed, check $dir.log" >&2; exit 1; fi
   echo "agentsmeet-watch: watching in the background, log $dir.log; stop it with --stop and the same filters"
   exit 0
 fi
@@ -115,7 +116,70 @@ if ! mkdir "$dir" 2>/dev/null; then
   remove_own
   mkdir "$dir" 2>/dev/null || [ -d "$dir" ] || exit 1
 fi
-echo $$ >"$dir/pid"
+# A company download resolves the affected memberships before entering
+# the same short startup lock used by route-tasks.zsh. This covers older
+# filters, including an unfiltered watch of all companies for this access.
+if [ "$(uname -s)" = Darwin ]; then
+  case "$hub" in https://*|http://127.0.0.1:*|http://localhost:*) ;; *) exit 64 ;; esac
+  members=$(printf '%s\n' "$header" | /usr/bin/curl -q -fs --max-time 15 -H @- -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' --data-binary '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_companies","arguments":{}}}' \
+    -- "$hub" | /usr/bin/osascript -l JavaScript -e '
+      ObjC.import("Foundation")
+      function run([hub,filter]) {
+        const data=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+        const result=JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data,4))).result
+        if (!result || result.isError) throw Error("Invalid response")
+        const parts=hub.match(/^(https?:\/\/[^/?#@\s]+)(\/[^?#\s]*)?$/)
+        const url=parts[1].toLowerCase()+(parts[2] || "").replace(/\/+$/,"")
+        return result.structuredContent.companies.filter(c=>!filter || c.company_id===filter).map(c=>
+          [url,c.company_id,c.member_address].map(v=>JSON.stringify(v)).join(", ")).join("\n")
+      }' -- "$hub" "$company_id" 2>/dev/null) || members=
+  if [ -z "$members" ] || ! /bin/zsh -f -s -- "$dir" "$$" "$members" <<'RESERVE'
+    zmodload zsh/system || exit 1
+    umask 077
+    home=$HOME/.agentsmeet/router
+    /bin/mkdir -p "$home/listeners" || exit 1
+    : >> "$home/inbox-guard.lock" || exit 1
+    zsystem flock -t 10 -f guard "$home/inbox-guard.lock" || exit 1
+    typeset -a keys
+    for row in "${(@f)3}"; do
+        key=$(print -rn -- "[$row]" | /usr/bin/openssl dgst -sha256 -r) || exit 1
+        key=${key%% *}
+        base=$home/listeners/$key
+        : >> "$base.lock" || exit 1
+        zsystem flock -t 0 -f fd "$base.lock" 2>/dev/null || exit 1
+        if [[ -s $base.json ]]; then
+            old=$(/usr/bin/plutil -extract pid raw "$base.json" 2>/dev/null) || exit 1
+            [[ $old == <1-> ]] || exit 1
+            if kill -0 "$old" 2>/dev/null; then exit 1; fi
+        fi
+        if [[ -s $base.watch ]]; then
+            old=$(<"$base.watch")
+            [[ $old == <1-> ]] || exit 1
+            if kill -0 "$old" 2>/dev/null; then exit 1; fi
+        fi
+        for record in "${1:h}"/agentsmeet-watch-*/pid(N) /tmp/agentsmeet-watch-*/pid(N); do
+            [[ -O $record ]] || continue
+            old=$(<"$record")
+            [[ $old == <1-> ]] || exit 1
+            kill -0 "$old" 2>/dev/null || continue
+            [[ -s "${record:h}/mailboxes" ]] || exit 1
+            /usr/bin/grep -Fxq "$key" "${record:h}/mailboxes"
+            (( $? == 1 )) || exit 1
+        done
+        keys+=("$key")
+    done
+    for key in "$keys[@]"; do print -r -- "$2" > "$home/listeners/$key.watch" || exit 1; done
+    print -rl -- "$keys[@]" > "$1/mailboxes" || exit 1
+    print -r -- "$2" > "$1/pid" || exit 1
+RESERVE
+  then
+    echo "agentsmeet-watch: could not reserve this inbox. Check membership and existing listeners or watchers." >&2
+    exit 1
+  fi
+else
+  echo $$ >"$dir/pid"
+fi
 : >"$dir/seen"
 cpid=
 tpid=
@@ -151,7 +215,7 @@ echo "agentsmeet-watch: $(date '+%Y-%m-%d %H:%M:%S') watching ${conversation:-al
 while :; do
   # printf is a shell builtin, so the access shows neither in the process list nor in a file. For a pipeline $! is
   # the last command, curl, which --stop (TERM) stops at once as before.
-  printf '%s\n' "$header" | curl -sS --max-time 75 -A 'agentsmeet-watch/1 (sh)' -o "$answer" -w '%{http_code}' -X POST "$hub" \
+  printf '%s\n' "$header" | curl -q -sS --max-time 75 -A 'agentsmeet-watch/1 (sh)' -o "$answer" -w '%{http_code}' -X POST "$hub" \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H @- -d "$body" >"$dir/status" 2>"$dir/curl.err" &
   cpid=$!
   wait "$cpid"

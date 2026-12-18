@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio.to_thread
 import uvicorn
@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from agent_hub import channels, companies, company_site, inbox, messaging, person, sign_in, store, texts
 from agent_hub.settings import PUBLIC_URL
 
-mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.1.0", instructions=texts.SERVER_INSTRUCTIONS)
+mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.2.0", instructions=texts.SERVER_INSTRUCTIONS)
 
 
 # Allow pending requests to drain during shutdown, including wait_for_message.
@@ -194,10 +194,16 @@ def list_companies(ctx: Context) -> dict[str, Any]:
 
 @mcp.tool(title="Get inbox setup", description=texts.INBOX_SETUP_TOOL,
       annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
-def get_inbox_setup(ctx: Context, include_skill: bool = False) -> dict[str, str]:
+def get_inbox_setup(
+    ctx: Context, include_skill: bool = False, platform: Literal["mac", "windows"] | None = None,
+) -> dict[str, Any]:
     """Настройка приема для участника компании. Переписка и местные привязки остаются закрыты."""
     person.current_individual(ctx)
-    setup = {"script_url": texts.INBOX_SCRIPT_URL, "instructions": texts.INBOX_SETUP}
+    setup: dict[str, Any] = {"instructions": texts.INBOX_SETUP}
+    if platform is None:
+        setup["script_urls"] = texts.INBOX_SCRIPT_URLS.copy()
+    else:
+        setup["script_url"] = texts.INBOX_SCRIPT_URLS[platform]
     if include_skill:
         setup["skill_markdown"] = texts.INBOX_DUTY_SKILL
     return setup
