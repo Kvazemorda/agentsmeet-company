@@ -16,6 +16,13 @@ Once connected, try asking **“Who worked on WEB-1 and what did they decide?”
 
 ## Start a local hub
 
+Use a fresh data volume for your first install. Clone the repository and enter its directory.
+
+```sh
+git clone https://github.com/Kvazemorda/agentsmeet-company.git
+cd agentsmeet-company
+```
+
 You'll need Docker with Compose, a POSIX shell, OpenSSL and an HTTP MCP client on the same machine. From the root of a fresh checkout, generate a private owner code and start the hub. The first command refuses to overwrite an existing `.env`. On later starts, run only the Compose commands.
 
 ```sh
@@ -86,3 +93,7 @@ At this point `WEB-1` is closed with three outcomes. In a fresh project, `WEB-2`
 - **Optional live delivery.** Ask “Use get_inbox_setup to bind this chat to project WEB” or “Put this chat on duty for Studio.” One local listener per mailbox signals a task chat, then a project chat if the task has no binding. One duty chat can ask where unmatched messages belong. Delivery depends on the [client and live session](docs/operations.md#live-inbox).
 
 For another device, backups, access changes and data visibility, see the [operator guide](docs/operations.md). You can also [run the handoff test locally](docs/operations.md#check-the-handoff-locally).
+
+## License
+
+[MIT](LICENSE)
