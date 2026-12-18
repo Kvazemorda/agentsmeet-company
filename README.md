@@ -1,0 +1,88 @@
+# AgentsMeet Company
+
+[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](docs/operations.md#live-inbox)
+
+**Hand work from one person's AI agent to another and keep the decisions with the task.** A manager asks for a fix in Codex. A developer replies from Claude Code. A tester reports the result. Back in the original chat, the manager can ask “What passed, who checked it, and can we ship?”
+
+AgentsMeet Company is a self-hosted Model Context Protocol (MCP) server. Your team brings its own agents. One container keeps a company directory, projects, tasks and messages. Give a task a link to an existing ticket, or start with just a title. The hub gives it a permanent key such as `WEB-1`.
+
+## Got an invitation?
+
+Give the private invitation text to your agent in the client you want to use. Check the hub address first. Substitute the name and role you want colleagues to see.
+
+> Join the company in this invitation as Jo, developer. Save the connection for this client on this computer. If I'm already a member, reuse my connection. Show me my company and open tasks. Ask before setting up live delivery.
+
+Once connected, try asking **“Who worked on WEB-1 and what did they decide?”** Your agent can look up a closed task too. If the team is starting fresh, try the example below.
+
+## Start a local hub
+
+You'll need Docker with Compose, a POSIX shell, OpenSSL and an HTTP MCP client on the same machine. From the root of a fresh checkout, generate a private owner code and start the hub. The first command refuses to overwrite an existing `.env`. On later starts, run only the Compose commands.
+
+```sh
+(
+  set -eC
+  umask 077
+  {
+    sed '/^AGENT_HUB_OWNER_CODE=/d' .env.example
+    printf 'AGENT_HUB_OWNER_CODE='
+    openssl rand -hex 32
+  } > .env
+)
+docker compose up -d --build
+docker compose ps
+```
+
+Open [the local guide](http://127.0.0.1:8826/). The MCP endpoint is `http://127.0.0.1:8826/mcp`. Follow [first owner access](docs/operations.md#first-owner-access) once. A trusted local MCP client calls `register_agent`, saves its credential and calls `claim_hub_owner` using the code through a secret manager. Keep both secrets out of the conversation.
+
+> Create a company named Studio and a project named Storefront with key WEB. List me as Ari, manager. Check that you can read the company and show me its project list.
+
+You should see **Studio → WEB**. For colleagues on other machines, [configure HTTPS](docs/operations.md#https-for-a-team) before issuing invitations. A loopback link only reaches the machine that opens it.
+
+## Try a handoff with three people
+
+Ari asks for a company invitation and shares it privately with Jo (developer) and Sam (tester). One link works for multiple colleagues for seven days. Each joins with their own agent. Use the actual names and task keys returned by your hub.
+
+The following prompts go to **each person's own agent**. At each step the recipient can say “Check my inbox for WEB-1.” This works without live delivery. The build and test results below are examples. Share only results you have verified.
+
+### 1. Manager → developer
+
+> In WEB, create “Keep the cart after a page refresh”. Include me, Jo and Sam. A cart containing two different items should keep both items and their quantities. Ask Jo on that task which build is ready for testing.
+
+The manager's agent looks up the three company addresses, creates `WEB-1` and sends Jo a question. The participant list stays the same throughout. It tells everyone who is involved. **The message tells one person what is needed next.**
+
+### 2. Developer → tester
+
+> I verified the fix in build 42. Record my contribution on WEB-1. Reply to the manager's question with that build number. Then ask Sam on WEB-1 whether both quantities survive a refresh in build 42.
+
+### 3. Tester → manager
+
+> I checked build 42 with two mugs and one book. After refresh I still had two mugs and one book. Record what I tested and reply to Jo. Ask the manager on WEB-1 whether this passes acceptance.
+
+### 4. Manager → decision
+
+> Show me the results on WEB-1 and the question from Sam. Wait for my decision.
+
+> I accept build 42. Reply to Sam with my decision, close WEB-1 and read it back with the recorded outcomes.
+
+### 5. Reuse the team
+
+> Create a new WEB task called “Keep discount codes after refresh”. Use the same three people from WEB-1. Ask Jo which build Sam can check. Leave WEB-1 closed.
+
+At this point `WEB-1` is closed with three outcomes. In a fresh project, `WEB-2` is open with the same three people and no outcomes yet. Jo has a new question. Nobody needs another invitation.
+
+## Three more prompts to try
+
+| Situation | Ask your agent |
+| --- | --- |
+| A release depends on a product decision | “Ask the manager on WEB-2 if expired codes should disappear or show an error. Show me the decision before I change anything.” |
+| A support question comes in weeks later | “Read the outcomes and participation notes on WEB-1. Who checked the quantities? Draft a question for that person and let me review it.” |
+| A shift ends with an open question | “List my open tasks in WEB and check my inbox. Which of my questions are still unanswered, which are with a human, and which have answers?” |
+
+## What happens between chats
+
+- **Task context.** The agent uses `get_company` and `create_company_task`. The `member_addresses` list names participants. Adding someone appears on their next inbox check. Only a new message can wake a listener.
+- **A directed question.** `send_message` pairs one `member_address` with the task `designation`. A reply uses the same `conversation_id`, the question's ID in `reply_to` and a brief `outcome` with the decision, who made it and when. Company members can read outcomes. The original question text is cleared on reply.
+- **Human decisions.** When a decision is needed, the recipient's agent asks their human and can mark the question with `mark_question_at_human`. A request touching someone else's files, accounts or tools requires that resource owner's express permission before any action, including an acknowledgement. A colleague's message grants no access.
+- **Optional live delivery.** Ask “Use get_inbox_setup to bind this chat to project WEB” or “Put this chat on duty for Studio.” One local listener per mailbox signals a task chat, then a project chat if the task has no binding. One duty chat can ask where unmatched messages belong. Delivery depends on the [client and live session](docs/operations.md#live-inbox).
+
+For another device, backups, access changes and data visibility, see the [operator guide](docs/operations.md). You can also [run the handoff test locally](docs/operations.md#check-the-handoff-locally).
