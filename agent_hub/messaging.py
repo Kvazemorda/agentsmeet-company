@@ -35,11 +35,17 @@ def build_send(person: str, text: str, conversation_id: str | None = None, reply
                *, work: bool = False, member_address: str | None = None,
                role: str | None = None, company_id: str | None = None,
                designation: tuple[str, str] | None = None, lookup: bool = False,
-               outcome: str | None = None) -> dict[str, Any]:
-    """Отправка, в том числе ответ с удалением текста выбранного входящего."""
+               outcome: str | None = None, file_ids: list[str] | None = None) -> dict[str, Any]:
+    """Отправка, в том числе ответ с удалением текста выбранного входящего.
+
+    Файлы есть только в рабочей переписке; в личных каналах file_ids дают отказ до записи.
+    """
     if work:
         result = store.send_company_message(person, text, conversation_id, reply_to, member_address,
-                                            role, company_id, designation, lookup=lookup, outcome=outcome)
+                                            role, company_id, designation, lookup=lookup, outcome=outcome,
+                                            file_ids=file_ids)
+    elif file_ids:
+        result = {"code": "files_work_only"}
     elif outcome is not None:
         result = {"code": "question_outcome_unavailable"}
     else:

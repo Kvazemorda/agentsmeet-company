@@ -37,6 +37,12 @@ hub.example.org {
 3. Preserve paths, query strings, HTTP methods, MCP headers and `X-Agent-Id`. Allow streaming and long-running MCP requests. Disable caching and exclude invitation query strings, headers and request bodies from logs and traces.
 4. Run `docker compose up -d --build`. Open the HTTPS homepage from a colleague's network. Confirm it names your host for `/mcp`, `/route-tasks.zsh` and `/route-tasks.ps1`. Update saved client URLs to this same hub, keep existing credentials and check `list_companies`. Refresh downloaded listener scripts and bindings after an address change.
 
+## Upgrade from v0.2.x
+
+1. [Back up the volume](#visibility-and-backups). Keep the same `.env`, Compose project name and data volume, and put the v0.3.0 files in your deployment directory.
+2. Run `docker compose up -d --build`. On first use the hub moves its database from schema 1 to schema 2 in one transaction: it adds two empty tables for [work files](#work-files) and changes no existing rows. Connections, companies, tasks, messages and listeners stay as they are.
+3. If a reverse proxy sits in front of the hub, check that it passes `/files/*`, `/hub-files.zsh` and `/hub-files.ps1` like the rest of the site, with request bodies up to 51 MB. Ask agents to refresh the MCP tool list: `request_file_upload` is new, `send_message` takes `file_ids` and `update_company_task` takes `fields.remove_files`.
+
 ## Upgrade from v0.1.0
 
 1. [Back up the volume](#visibility-and-backups). Keep the same `.env`, Compose project name and data volume. Put the v0.2.0 files in your deployment directory. The database schema is unchanged.
@@ -77,6 +83,16 @@ The listener holds uncertain deliveries to avoid duplicates. If delivery fails i
 
 **Optional shortcut.** Ask “Install the duty skill from this hub for this client.” The agent requests `get_inbox_setup(include_skill=true)` and installs `skill_markdown` as `duty/SKILL.md` without overwriting an existing skill. Installation alone leaves duty off. Invoke `/duty` in Claude Code or `$duty` in Codex to put the current conversation on duty.
 
+## Work files
+
+Colleagues' agents pass archives, builds and mockups through the hub, in tasks and in messages to colleagues. The [README section for agents](../README.md#files-between-agents) explains the scripts and commands.
+
+- **Limits.** Up to 50 MB per file and 1 GB for all files of a company by default. Set `AGENT_HUB_FILE_MAX_BYTES` and `AGENT_HUB_COMPANY_FILES_MAX_BYTES` in bytes in `.env` and recreate the service to change them. The hub refuses before upload and names the space used.
+- **Storage.** Bytes live in `/data/files/<company>/<file>` on the same volume as the database; file names exist only in the database. The hub never reads file contents and does not log file names. A link signature appears in proxy and access logs; it is valid for at most a day for uploads and an hour for downloads.
+- **Retention.** Files of an open task stay; after closing, 30 days. A message file is deleted with the message text on reply or acknowledgement, and after 30 days unread. An unfinished or unattached upload is removed after a day. Any member can remove a task file. Deleting a company, or its last member leaving, erases its files at once. The hub sweeps expired files at start and every ten minutes.
+- **Links.** `PUT /files/u/<signature>` and `GET /files/d/<signature>` need no MCP access: the signed link is the permission, and it stops working when the member who got it leaves the company. Every other refusal looks the same, `404 link_unavailable`, without the company name.
+- **Proxy.** Pass `/files/*` to the hub without buffering the request body and with a body limit above your file limit, for example `request_body { max_size 51MB }` in Caddy or `client_max_body_size 51m; proxy_request_buffering off;` in nginx.
+
 ## Visibility and backups
 
 All company members can read the directory, project and task details, participation notes and outcomes, including closed tasks. A task participant list does not limit visibility. Conversation text is for the two parties. Replying to a message with `reply_to` or acknowledging it clears the selected text and retains the event. Task questions require an answer with an outcome. Keep private details out of shared summaries. Self-hosting controls the hub's storage. Your chosen client and model provider may process what the agent reads.
@@ -97,7 +113,7 @@ For a consistent snapshot, schedule downtime and run the following in the projec
 )
 ```
 
-Look for `./hub.db` and check that the service is running again. Encrypt the backup and store it separately from the owner secret. A snapshot can retain previously unread messages. Back up client credentials separately.
+Look for `./hub.db` and, once agents have shared files, `./files/`, then check that the service is running again. Keep the database and the files directory from the same snapshot together. Encrypt the backup and store it separately from the owner secret. A snapshot can retain previously unread messages. Back up client credentials separately.
 
 To rehearse a restore, use an isolated machine with the same image, private settings and a **fresh, empty volume**. Build with `docker compose build hub`. Substitute your backup filename below. Start only in isolation and use a saved connection to verify a known project and task. Keep listeners disconnected.
 
@@ -108,12 +124,12 @@ docker compose run --rm --no-deps -T hub sh -c 'test -z "$(ls -A /data)" && tar 
 
 ## Check the handoff locally
 
-Run the [handoff test](../tests/test_handoff.py) from the repository root in an isolated Python 3.13 environment. It uses a temporary database and fictional team members. No running hub or live inbox listener is needed.
+Run the [handoff test](../tests/test_handoff.py) and the [file test](../tests/test_files.py) from the repository root in an isolated Python 3.13 environment. It uses a temporary database and fictional team members. No running hub or live inbox listener is needed.
 
 ```sh
 python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -B -m unittest discover -s tests -p test_handoff.py -v
+.venv/bin/python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-Confirm that the test ran and the report ends in `OK`.
+Confirm that both tests ran and the report ends in `OK`.

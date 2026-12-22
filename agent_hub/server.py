@@ -6,6 +6,9 @@ import sys
 import time
 from typing import Annotated, Any, Literal
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import anyio.to_thread
 import uvicorn
 from mcp.server import MCPServer
@@ -14,10 +17,10 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 
-from agent_hub import channels, companies, company_site, inbox, messaging, person, sign_in, store, texts
+from agent_hub import channels, companies, company_site, files, inbox, messaging, person, sign_in, store, texts
 from agent_hub.settings import PUBLIC_URL
 
-mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.2.0", instructions=texts.SERVER_INSTRUCTIONS)
+mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.3.0", instructions=texts.SERVER_INSTRUCTIONS)
 
 
 # Allow pending requests to drain during shutdown, including wait_for_message.
@@ -56,6 +59,17 @@ MemberRole = Annotated[str | None, Field(description="An explicitly requested ro
 Designation = Annotated[str | None, Field(description="The working task designation, such as WEB-12.")]
 ChosenCompany = Annotated[str | None, Field(description="The chosen company when the task designation is ambiguous.")]
 Outcome = Annotated[str | None, Field(description="For a task question, one or two sentences with the decision, who made it and when.")]
+FileIds = Annotated[Any, Field(description=texts.FILE_IDS_DESCRIPTION,
+                               json_schema_extra={"type": ["array", "null"], "items": {"type": "string"}})]
+
+
+def _file_ids(value: Any) -> list[str] | None | bool:
+    """A list of file ids; a wrong shape gives False so the hub, not the client schema, explains the refusal."""
+    if value is None or value == []:
+        return None
+    if isinstance(value, list) and all(isinstance(item, str) and item for item in value):
+        return value
+    return False
 
 
 @mcp.tool(
@@ -73,14 +87,19 @@ def send_message(
     designation: Designation = None,
     company_id: ChosenCompany = None,
     outcome: Outcome = None,
+    file_ids: FileIds = None,
 ) -> dict[str, Any]:
     """Передать сообщение коллеге, при ответе подтвердить выбранное входящее."""
     work = (store.company_from_conversation(conversation_id) is not None
             or any(value is not None for value in (member_address, role, designation, company_id)))
     owner = person.current_individual(ctx)
+    attached = _file_ids(file_ids)
+    if attached is False:
+        return messaging._response({"code": "file_unavailable"}, "sent", "", "")
     return messaging.build_send(owner, text, conversation_id, reply_to, work=work,
                                 member_address=member_address, role=role, company_id=company_id,
-                                designation=companies._designation(designation), lookup=designation is not None, outcome=outcome)
+                                designation=companies._designation(designation), lookup=designation is not None, outcome=outcome,
+                                file_ids=attached)
 
 
 @mcp.tool(
@@ -304,6 +323,22 @@ def read_company_tasks(ctx: Context, company_id: str | None = None, designation:
     return companies.read_tasks(person.current_individual(ctx), company_id, designation)
 
 
+@mcp.tool(title="Request file upload", description=texts.FILE_UPLOAD_TOOL,
+          annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+def request_file_upload(
+    company_id: CompanyId,
+    file_name: Annotated[Any, Field(description="The file name colleagues will see, such as build.zip.",
+                                    json_schema_extra={"type": "string"})],
+    size_bytes: Annotated[Any, Field(description="Exact file size in bytes.", json_schema_extra={"type": "integer"})],
+    ctx: Context,
+    designation: Annotated[Any, Field(description=(
+        "Task designation such as WEB-12 to attach the file to that task. Leave it out for a file you will pass "
+        "in send_message file_ids."), json_schema_extra={"type": ["string", "null"]})] = None,
+) -> dict[str, Any]:
+    """Room for a file and a one-time upload link; the bytes go over HTTP, not through MCP."""
+    return companies.request_upload(person.current_individual(ctx), company_id, file_name, size_bytes, designation)
+
+
 @mcp.tool(title="Update company task", description=texts.COMPANY_TASK_UPDATE_TOOL,
           annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False))
 def update_company_task(
@@ -314,6 +349,7 @@ def update_company_task(
             "title": {"type": "string"}, "description": {"type": ["string", "null"]},
             "tracker_url": {"type": ["string", "null"]}, "state": {"type": "string", "enum": ["open", "closed"]},
             "member_addresses": {"type": "array", "items": {"type": "string"}},
+            "remove_files": {"type": "array", "items": {"type": "string"}},
         }},
     )],
 ) -> dict[str, Any]:
@@ -354,8 +390,19 @@ def build_app(public_url: str, host: str = "127.0.0.1") -> Starlette:
     """Serve the company hub at the configured base URL."""
     app = mcp.streamable_http_app(stateless_http=True, json_response=True, host=host)
     app.router.routes.extend(sign_in.routes(public_url))
+    # Work files: upload and download by a signed link, outside sign-in and the MCP access check.
+    app.router.routes.extend(files.routes())
     app.add_middleware(sign_in.AccessCheck, public_url=public_url)
     app.router.routes.extend(company_site.routes())
+    inner = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application: Starlette) -> AsyncIterator[Any]:
+        """The SDK lifespan plus the file retention sweep at start and every ten minutes."""
+        async with inner(application) as state, files.Sweeper():
+            yield state
+
+    app.router.lifespan_context = lifespan
     return app
 
 

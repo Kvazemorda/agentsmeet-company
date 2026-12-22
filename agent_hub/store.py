@@ -1,20 +1,28 @@
-"""SQLite storage for company access, work records and messages."""
+"""SQLite storage for company access, work records, messages and work files.
+
+Schema 2 adds work files: company_files (one row per task or message file) and hub_secrets (the key that signs file
+links). The upgrade creates empty tables; the key appears with the first upload request. File bytes live in the files
+directory next to the database (files_root) as <company>/<file id>; file names exist only in the database. Bytes are
+erased only after the transaction that removes them commits (remove).
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import secrets
+import shutil
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from agent_hub import wakeup
+from agent_hub import filelinks, wakeup
+from agent_hub.settings import COMPANY_FILES_MAX_BYTES, FILE_MAX_BYTES
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "data" / "hub.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 CHANNEL = "direct"
 COMPANY_PREFIX = "company:"
 
@@ -115,6 +123,25 @@ ACCESS_SCHEMA = (
 )
 
 
+# Schema 1 -> 2: work files and the link signing key. Empty tables; uploader_address has no foreign key so a task file
+# outlives its author's membership.
+FILE_SCHEMA = (
+    """CREATE TABLE company_files (
+        id TEXT PRIMARY KEY, company_id TEXT NOT NULL REFERENCES companies (id) ON DELETE CASCADE,
+        project_key TEXT, number INTEGER, message_id TEXT REFERENCES messages (id) ON DELETE CASCADE,
+        uploader_address TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'stored', 'deleted')),
+        created_at INTEGER NOT NULL, stored_at INTEGER, expires_at INTEGER, deleted_at INTEGER,
+        deleted_reason TEXT CHECK (deleted_reason IN ('removed', 'answered', 'expired')), deleted_by TEXT,
+        FOREIGN KEY (company_id, project_key, number) REFERENCES company_tasks (company_id, project_key, number)
+            ON DELETE CASCADE)""",
+    "CREATE INDEX company_files_task ON company_files (company_id, project_key, number)",
+    "CREATE INDEX company_files_message ON company_files (message_id)",
+    "CREATE TABLE hub_secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL)",
+)
+FILE_KEY = "file_links"
+
+
 def db_path() -> Path:
     """Путь к файлу базы: AGENT_HUB_DB или data/hub.db."""
     value = os.environ.get("AGENT_HUB_DB")
@@ -136,9 +163,12 @@ def _initialize(connection: sqlite3.Connection) -> None:
         if version == SCHEMA_VERSION:
             connection.commit()
             return
-        if version != 0:
+        if version not in (0, 1):
             raise RuntimeError("Unsupported hub schema version")
-        for statement in (*SCHEMA, *CHANNEL_SCHEMA, *COMPANY_SCHEMA, *COMPANY_MESSAGE_SCHEMA, *ACCESS_SCHEMA):
+        if version == 0:
+            for statement in (*SCHEMA, *CHANNEL_SCHEMA, *COMPANY_SCHEMA, *COMPANY_MESSAGE_SCHEMA, *ACCESS_SCHEMA):
+                connection.execute(statement)
+        for statement in FILE_SCHEMA:
             connection.execute(statement)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.commit()
@@ -164,10 +194,13 @@ def _connect(path: Path | None = None) -> sqlite3.Connection:
 
 
 @contextmanager
-def _transaction(*, write: bool = False, wake: set[str] | None = None) -> Iterator[sqlite3.Connection]:
+def _transaction(
+    *, write: bool = False, wake: set[str] | None = None, remove: list[Path] | None = None,
+) -> Iterator[sqlite3.Connection]:
     """Один снимок чтения либо атомарная запись после завершенной инициализации.
 
     Люди, которых операция добавила в wake, будятся только после успешной фиксации; при ошибке никто не будится.
+    Файлы и каталоги, которые операция добавила в remove, стираются тоже только после фиксации.
     """
     connection = _connect()
     try:
@@ -178,6 +211,30 @@ def _transaction(*, write: bool = False, wake: set[str] | None = None) -> Iterat
         connection.close()
     if wake:
         wakeup.notify(wake)
+    if remove:
+        erase(remove)
+
+
+def files_root() -> Path:
+    """Каталог байтов файлов: AGENT_HUB_FILES или files рядом с базой."""
+    value = os.environ.get("AGENT_HUB_FILES")
+    return Path(value) if value else db_path().parent / "files"
+
+
+def file_path(company_id: str, file_id: str) -> Path:
+    return files_root() / company_id / file_id
+
+
+def erase(paths: list[Path]) -> None:
+    """Стереть байты после фиксации; ошибку стирания подберет уборка (files.sweep)."""
+    for path in paths:
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _wake_conversation(connection: sqlite3.Connection, wake: set[str], conversation_id: str) -> None:
@@ -361,15 +418,19 @@ def _company_peer(connection: sqlite3.Connection, company_id: str, conversation:
 def send_company_message(
     person: str, text: str, conversation_id: str | None, reply_to: str | None, member_address: str | None,
     role: str | None, company_id: str | None, designation: tuple[str, str] | None, *, lookup: bool,
-    outcome: str | None = None,
+    outcome: str | None = None, file_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Найти единственного адресата и отправить рабочее сообщение с проверкой обеих сторон."""
+    """Найти единственного адресата и отправить рабочее сообщение с проверкой обеих сторон.
+
+    file_ids прикладывают загруженные этим же участником файлы; ответ стирает файлы исходного сообщения.
+    """
     if sum(value is not None for value in (conversation_id, member_address, role)) != 1:
         return {"code": "choose_context"}
     if (reply_to is not None and conversation_id is None) or (role is not None and not lookup):
         return {"code": "choose_context"}
     wake: set[str] = set()
-    with _transaction(write=True, wake=wake) as connection:
+    remove: list[Path] = []
+    with _transaction(write=True, wake=wake, remove=remove) as connection:
         conversation = None
         peer = None
         if conversation_id is not None:
@@ -451,6 +512,17 @@ def send_company_message(
             return {"code": "question_outcome_required"}
         if outcome is not None and not answers_question:
             return {"code": "question_outcome_unavailable"}
+        now = int(filelinks.clock())
+        attached = sorted(set(file_ids or ()))
+        if attached:
+            own_address = _company_member(connection, person, company_id)["member_address"]
+            for file_id in attached:
+                if connection.execute(
+                    "SELECT 1 FROM company_files WHERE id = ? AND company_id = ? AND uploader_address = ? AND state = 'stored' "
+                    "AND project_key IS NULL AND message_id IS NULL AND stored_at > ?",
+                    (file_id, company_id, own_address, now - filelinks.UNATTACHED_SECONDS),
+                ).fetchone() is None:
+                    return {"code": "file_unavailable", "file_id": file_id}
         if conversation is None:
             conversation_id = f"{purpose}:{_id()}"
             connection.execute(
@@ -462,6 +534,12 @@ def send_company_message(
         message_id = _insert_message(connection, conversation_id, own_id, reply_to, text)
         wake.add(peer["person"])
         result = {"company_id": company_id, "conversation_id": conversation_id, "message_id": message_id}
+        if attached:
+            connection.executemany(
+                "UPDATE company_files SET message_id = ?, expires_at = ? WHERE id = ?",
+                ((message_id, now + filelinks.KEEP_SECONDS, file_id) for file_id in attached),
+            )
+            result["files"] = _message_files(connection, message_id, own_address)
         if task is not None:
             task_key = (company_id, task["project_key"], task["number"])
             kind = "answer" if original is not None and original["kind"] is not None else "question"
@@ -476,6 +554,7 @@ def send_company_message(
                     "VALUES (?, ?, ?, ?, ?, ?)", (reply_to, message_id, *task_key, outcome.strip()),
                 )
         if reply_to is not None:
+            _drop_message_files(connection, reply_to, now, remove)
             connection.execute("UPDATE messages SET body = NULL, received = 1 WHERE id = ?", (reply_to,))
             result["acknowledged_message_id"] = reply_to
         return result
@@ -527,8 +606,12 @@ def _incoming_message(
 
 
 def acknowledge_message(person: str, message_id: str) -> dict[str, Any]:
-    """Подтвердить только свое входящее; рабочий вопрос остается до ответа или отметки."""
-    with _transaction(write=True) as connection:
+    """Подтвердить только свое входящее; рабочий вопрос остается до ответа или отметки.
+
+    Файлы рабочего сообщения стираются вместе с текстом.
+    """
+    remove: list[Path] = []
+    with _transaction(write=True, remove=remove) as connection:
         row = _incoming_message(connection, person, message_id)
         if row is None:
             return {"code": "context_unavailable"}
@@ -541,6 +624,7 @@ def acknowledge_message(person: str, message_id: str) -> dict[str, Any]:
             del result["purpose"]
             if row["kind"] == "question" and row["answer_id"] is None:
                 return {"code": "question_requires_reply", **result, "state": "at_human" if row["at_human"] else "unanswered"}
+            _drop_message_files(connection, message_id, int(filelinks.clock()), remove)
         connection.execute("UPDATE messages SET body = NULL, received = 1 WHERE id = ?", (message_id,))
         return result
 
@@ -768,6 +852,9 @@ def _company_conversations(
                 "text": message["body"], "received": bool(message["received"]),
                 "new": incoming and not message["received"] and not message["at_human"],
             }
+            files = _message_files(connection, message["id"], own["member_address"])
+            if files:
+                entry["files"] = files
             if message["kind"] is not None:
                 entry["task"] = _work_task_summary(message)
                 entry["kind"] = message["kind"]
@@ -914,11 +1001,17 @@ def _task_summary(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _open_with(company_id: str, designation: str) -> dict[str, Any]:
+    """готовый вызов, которым агент любого участника компании открывает задачу."""
+    return {"tool": "read_company_tasks", "arguments": {"company_id": company_id, "designation": designation}}
+
+
 def _work_task_summary(row: sqlite3.Row) -> dict[str, Any]:
     """Короткий блок задачи для сообщений и ожидания, с трекером при наличии."""
     result = {**_task_summary(row), "project_name": row["project_name"]}
     if row["tracker_url"] is not None:
         result["tracker_url"] = row["tracker_url"]
+    result["open_with"] = _open_with(row["company_id"], result["designation"])
     return result
 
 
@@ -1067,8 +1160,11 @@ _TASK_FROM = """
 _TASK_ROWS = _TASK_SELECT + _TASK_FROM
 
 
-def _task_details(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    """Единое представление задачи для чтения, записи и инбокса."""
+def _task_details(connection: sqlite3.Connection, row: sqlite3.Row, reader: str | None = None) -> dict[str, Any]:
+    """Единое представление задачи для чтения, записи и инбокса.
+
+    reader это адрес участника, для которого подписываются ссылки скачивания файлов задачи.
+    """
     company_id, project_key, number = row["company_id"], row["project_key"], row["number"]
     members = connection.execute(
         """SELECT m.member_address, m.display_name, m.role, a.participation
@@ -1085,7 +1181,8 @@ def _task_details(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str,
         "WHERE o.company_id = ? AND o.project_key = ? AND o.number = ? ORDER BY m.seq",
         (company_id, project_key, number),
     )
-    return {
+    designation = f"{project_key}-{number}"
+    details = {
         **_task_summary(row), "company_id": company_id, "company_name": row["company_name"],
         "outcomes": [outcome["outcome"] for outcome in outcomes],
         "project_name": row["project_name"], "description": row["description"], "tracker_url": row["tracker_url"],
@@ -1093,7 +1190,19 @@ def _task_details(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str,
             {**_colleague(member), **({"participation": member["participation"]} if member["participation"] else {})}
             for member in members
         ],
+        "files": _task_files(connection, company_id, project_key, number, reader),
+        "open_with": _open_with(company_id, designation),
+        "colleague_line": (
+            f"{designation} in the company {row['company_name']}: the agent of any member of this company opens it "
+            f"with read_company_tasks and this designation."
+        ),
     }
+    if row["tracker_url"] is None:
+        details["tracker_hint"] = (
+            "This task has no tracker link yet. If the company keeps a tracker card for it, add the link with "
+            "update_company_task and fields.tracker_url, so colleagues and their humans can open the card."
+        )
+    return details
 
 
 def _task_row(connection: sqlite3.Connection, company_id: str, project_key: str, number: int | str) -> sqlite3.Row | None:
@@ -1143,7 +1252,7 @@ def create_company_task(
             (company_id, project_key, number, title, description, tracker_url, company["member_address"]),
         )
         _add_task_members(connection, company_id, project_key, number, addresses)
-        return _task_details(connection, _task_row(connection, company_id, project_key, number))
+        return _task_details(connection, _task_row(connection, company_id, project_key, number), company["member_address"])
 
 
 def _assigned_tasks(
@@ -1157,7 +1266,7 @@ def _assigned_tasks(
     if open_only:
         conditions += " AND t.state = 'open'"
     return connection.execute(
-        _TASK_SELECT + ", m.role AS my_role" + _TASK_FROM +
+        _TASK_SELECT + ", m.role AS my_role, m.member_address AS my_address" + _TASK_FROM +
         """JOIN company_task_members a USING (company_id, project_key, number)
            JOIN company_members m USING (company_id, member_address)""" + conditions
         + " ORDER BY c.name, t.company_id, t.project_key, t.number", params,
@@ -1211,7 +1320,9 @@ def read_company_tasks(
         if lookup or (company_id is not None and _company_member(connection, owner, company_id) is None):
             resolved = _resolve_company_task(connection, owner, company_id, designation)
             if "task" in resolved:
-                return {"task": _task_details(connection, resolved["task"])}
+                task = resolved["task"]
+                reader = _company_member(connection, owner, task["company_id"])["member_address"]
+                return {"task": _task_details(connection, task, reader)}
             return resolved
         return {"projects": _own_project_tasks(connection, owner, company_id)}
 
@@ -1219,7 +1330,7 @@ def read_company_tasks(
 def _company_inbox(connection: sqlite3.Connection, owner: str) -> list[dict[str, Any]]:
     tasks = []
     for row in _assigned_tasks(connection, owner):
-        task = _task_details(connection, row)
+        task = _task_details(connection, row, row["my_address"])
         if row["my_role"] is not None:
             task["my_role"] = row["my_role"]
         tasks.append(task)
@@ -1245,9 +1356,15 @@ def update_company_task(
     owner: str, company_id: str, designation: tuple[str, str] | None, fields: dict[str, Any],
     request_error: str | None,
 ) -> dict[str, Any]:
-    """Применить переданные поля и разницу назначений в одной транзакции без пробуждения."""
-    with _transaction(write=True) as connection:
-        if _company_member(connection, owner, company_id) is None:
+    """Применить переданные поля и разницу назначений в одной транзакции без пробуждения.
+
+    remove_files убирает файлы задачи у всех, убрать может любой участник компании. Закрытие задает живым
+    файлам срок 30 дней, повторное открытие в этот срок его снимает.
+    """
+    remove: list[Path] = []
+    with _transaction(write=True, remove=remove) as connection:
+        member = _company_member(connection, owner, company_id)
+        if member is None:
             return _company_unavailable(connection, owner, company_id)
         row = _task_row(connection, company_id, *designation) if designation else None
         if row is None:
@@ -1255,18 +1372,41 @@ def update_company_task(
         if request_error:
             return {"code": request_error}
         project_key, number = row["project_key"], row["number"]
+        now = int(filelinks.clock())
+        removed = sorted(fields.get("remove_files", ()))
+        for file_id in removed:
+            if connection.execute(
+                "SELECT 1 FROM company_files WHERE id = ? AND company_id = ? AND project_key = ? AND number = ? "
+                "AND state = 'stored' AND (expires_at IS NULL OR expires_at > ?)", (file_id, company_id, project_key, number, now),
+            ).fetchone() is None:
+                return {"code": "file_unavailable", "file_id": file_id}
         if "member_addresses" in fields:
             addresses = fields["member_addresses"]
             if not _company_has_addresses(connection, company_id, addresses):
                 return {"code": "task_members_unavailable"}
             _change_task_members(connection, row, addresses)
+        for file_id in removed:
+            connection.execute(
+                "UPDATE company_files SET state = 'deleted', deleted_reason = 'removed', deleted_at = ?, deleted_by = ? "
+                "WHERE id = ?", (now, member["member_address"], file_id),
+            )
+            remove.append(file_path(company_id, file_id))
+        state = fields.get("state", row["state"])
+        if state != row["state"]:
+            task_files = "WHERE company_id = ? AND project_key = ? AND number = ? AND state = 'stored'"
+            if state == "closed":
+                connection.execute("UPDATE company_files SET expires_at = ? " + task_files + " AND expires_at IS NULL",
+                                   (now + filelinks.KEEP_SECONDS, company_id, project_key, number))
+            else:
+                connection.execute("UPDATE company_files SET expires_at = NULL " + task_files + " AND expires_at > ?",
+                                   (company_id, project_key, number, now))
         changed = tuple(fields.get(column, row[column]) for column in ("title", "description", "tracker_url", "state"))
         connection.execute(
             """UPDATE company_tasks SET title = ?, description = ?, tracker_url = ?, state = ?
                WHERE company_id = ? AND project_key = ? AND number = ?""",
             (*changed, company_id, project_key, number),
         )
-        return _task_details(connection, _task_row(connection, company_id, project_key, number))
+        return _task_details(connection, _task_row(connection, company_id, project_key, number), member["member_address"])
 
 
 def set_task_participation(
@@ -1290,11 +1430,15 @@ def set_task_participation(
         )
         if not updated.rowcount:
             return {"code": "task_not_assigned"}
-        return _task_details(connection, row)
+        return _task_details(connection, row, company["member_address"])
 
 
-def _delete_company(connection: sqlite3.Connection, company_id: str) -> None:
-    """Сохранить только метки действующих участников и удалить рабочие строки компании."""
+def _delete_company(connection: sqlite3.Connection, company_id: str, remove: list[Path]) -> None:
+    """Сохранить только метки действующих участников и удалить рабочие строки компании.
+
+    Записи о файлах уходят каскадом, каталог файлов компании стирается после фиксации.
+    """
+    remove.append(files_root() / company_id)
     members = connection.execute("SELECT person FROM company_members WHERE company_id = ?", (company_id,)).fetchall()
     connection.executemany(
         "INSERT INTO company_deletion_marks (mark) VALUES (?)",
@@ -1309,7 +1453,8 @@ def _delete_company(connection: sqlite3.Connection, company_id: str) -> None:
 
 def leave_company(owner: str, company_id: str) -> dict[str, Any]:
     """Выход, передача прав самому давнему коллеге или удаление при последнем выходе."""
-    with _transaction(write=True) as connection:
+    remove: list[Path] = []
+    with _transaction(write=True, remove=remove) as connection:
         company = _company_member(connection, owner, company_id)
         if company is None:
             return _company_unavailable(connection, owner, company_id)
@@ -1320,7 +1465,7 @@ def leave_company(owner: str, company_id: str) -> dict[str, Any]:
                 (company_id, address),
             ).fetchone()
             if successor is None:
-                _delete_company(connection, company_id)
+                _delete_company(connection, company_id, remove)
                 return {"company_deleted": True}
             connection.execute("UPDATE companies SET creator_address = ? WHERE id = ?", (successor["member_address"], company_id))
         connection.execute("DELETE FROM company_members WHERE company_id = ? AND member_address = ?", (company_id, address))
@@ -1358,11 +1503,246 @@ def remove_company_member(owner: str, company_id: str, address: str, now: int | 
 
 def delete_company(owner: str, company_id: str) -> dict[str, Any]:
     """Удалить компанию от имени создателя в той же транзакции, где проверены его права."""
-    with _transaction(write=True) as connection:
+    remove: list[Path] = []
+    with _transaction(write=True, remove=remove) as connection:
         company = _company_member(connection, owner, company_id)
         if company is None:
             return _company_unavailable(connection, owner, company_id)
         if company["member_address"] != company["creator_address"]:
             return {"code": "company_creator_required"}
-        _delete_company(connection, company_id)
+        _delete_company(connection, company_id, remove)
         return {}
+
+
+# Файлы рабочей части: место под файл, загрузка, скачивание по подписанной ссылке, сроки хранения.
+# Ссылки подписываются для адреса участника, который читает задачу или сообщение; проверка при загрузке и скачивании
+# ищет этот адрес среди текущих участников компании файла.
+
+def _file_key(connection: sqlite3.Connection, *, create: bool = False) -> bytes | None:
+    if create:
+        connection.execute("INSERT OR IGNORE INTO hub_secrets (name, value) VALUES (?, ?)", (FILE_KEY, secrets.token_bytes(32)))
+    row = connection.execute("SELECT value FROM hub_secrets WHERE name = ?", (FILE_KEY,)).fetchone()
+    return bytes(row[0]) if row else None
+
+
+def file_link_key() -> bytes | None:
+    """Ключ подписи ссылок или None, пока никто не запрашивал место под файл."""
+    with _transaction() as connection:
+        return _file_key(connection)
+
+
+def _company_used(connection: sqlite3.Connection, company_id: str) -> int:
+    return connection.execute(
+        "SELECT COALESCE(SUM(size), 0) FROM company_files WHERE company_id = ? AND state IN ('pending', 'stored')",
+        (company_id,),
+    ).fetchone()[0]
+
+
+def _largest_files(connection: sqlite3.Connection, company_id: str) -> list[dict[str, Any]]:
+    """До пяти самых больших файлов компании: что можно убрать, чтобы освободить место."""
+    result = []
+    for row in connection.execute(
+        "SELECT id, name, size, project_key, number, message_id FROM company_files "
+        "WHERE company_id = ? AND state = 'stored' ORDER BY size DESC, stored_at LIMIT 5", (company_id,),
+    ):
+        entry: dict[str, Any] = {"file_id": row["id"], "name": row["name"], "size_bytes": row["size"]}
+        if row["project_key"] is not None:
+            entry["designation"] = f'{row["project_key"]}-{row["number"]}'
+        elif row["message_id"] is not None:
+            entry["message_id"] = row["message_id"]
+        else:
+            entry["unattached"] = True
+        result.append(entry)
+    return result
+
+
+def reserve_file(
+    owner: str, company_id: str, designation: tuple[str, str] | None, name: str, size: int, now: int, *, lookup: bool,
+) -> dict[str, Any]:
+    """Занять место под файл задачи или будущего сообщения. При отказе ничего не записывается."""
+    with _transaction(write=True) as connection:
+        member = _company_member(connection, owner, company_id)
+        if member is None:
+            return _company_unavailable(connection, owner, company_id)
+        task = None
+        if lookup:
+            task = _task_row(connection, company_id, *designation) if designation else None
+            if task is None:
+                return {"code": "task_unavailable", "projects": _own_project_tasks(connection, owner, company_id)}
+        used = _company_used(connection, company_id)
+        if size > FILE_MAX_BYTES or used + size > COMPANY_FILES_MAX_BYTES:
+            too_large = size > FILE_MAX_BYTES
+            return {"code": "file_too_large" if too_large else "company_files_full",
+                    "size_bytes": size, "limit_bytes": FILE_MAX_BYTES if too_large else COMPANY_FILES_MAX_BYTES,
+                    "file_limit_bytes": FILE_MAX_BYTES, "company_limit_bytes": COMPANY_FILES_MAX_BYTES,
+                    "used_bytes": used, "free_bytes": max(COMPANY_FILES_MAX_BYTES - used, 0),
+                    "largest_files": _largest_files(connection, company_id)}
+        key = _file_key(connection, create=True)
+        file_id = _id()
+        connection.execute(
+            "INSERT INTO company_files (id, company_id, project_key, number, uploader_address, name, size, state, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (file_id, company_id, task["project_key"] if task else None, task["number"] if task else None,
+             member["member_address"], name, size, now),
+        )
+        attached = ({"kind": "task", "designation": f'{task["project_key"]}-{task["number"]}', "company_id": company_id}
+                    if task else {"kind": "message", "company_id": company_id})
+        return {"file_id": file_id, "company_id": company_id, "member_address": member["member_address"], "key": key,
+                "name": name, "size_bytes": size, "attached_to": attached,
+                "used_bytes": used + size, "limit_bytes": COMPANY_FILES_MAX_BYTES, "file_limit_bytes": FILE_MAX_BYTES}
+
+
+def upload_target(file_id: str, address: str) -> dict[str, Any] | None:
+    """Ожидающая загрузки запись, если ее автор по-прежнему участник компании."""
+    with _transaction() as connection:
+        row = connection.execute(
+            "SELECT f.company_id, f.size, f.created_at FROM company_files f JOIN company_members m "
+            "ON m.company_id = f.company_id AND m.member_address = f.uploader_address "
+            "WHERE f.id = ? AND f.uploader_address = ? AND f.state = 'pending'", (file_id, address),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def mark_stored(file_id: str, address: str, sha256: str, now: int) -> dict[str, Any] | None:
+    """Загрузка завершена: файл задачи сразу виден в задаче, файл сообщения ждет send_message сутки."""
+    with _transaction(write=True) as connection:
+        row = connection.execute(
+            "SELECT f.*, t.state AS task_state FROM company_files f JOIN company_members m "
+            "ON m.company_id = f.company_id AND m.member_address = f.uploader_address "
+            "LEFT JOIN company_tasks t ON (t.company_id, t.project_key, t.number) = (f.company_id, f.project_key, f.number) "
+            "WHERE f.id = ? AND f.uploader_address = ? AND f.state = 'pending'", (file_id, address),
+        ).fetchone()
+        if row is None:
+            return None
+        expires_at = now + filelinks.KEEP_SECONDS if row["task_state"] == "closed" else None
+        connection.execute(
+            "UPDATE company_files SET state = 'stored', sha256 = ?, stored_at = ?, expires_at = ? WHERE id = ?",
+            (sha256, now, expires_at, file_id),
+        )
+        result: dict[str, Any] = {"file_id": file_id, "name": row["name"], "size_bytes": row["size"], "sha256": sha256,
+                                  "company_id": row["company_id"]}
+        if row["project_key"] is not None:
+            result["attached_to"] = {"kind": "task", "designation": f'{row["project_key"]}-{row["number"]}',
+                                     "company_id": row["company_id"]}
+            result["expires_at"] = filelinks.stamp(expires_at)
+        else:
+            result["attached_to"] = {"kind": "message", "company_id": row["company_id"]}
+            result["attach_by"] = filelinks.stamp(now + filelinks.UNATTACHED_SECONDS)
+        return result
+
+
+def download_target(file_id: str, address: str, now: int) -> dict[str, Any] | None:
+    """Файл для скачивания: читающий адрес остается участником компании, у файла сообщения он одна из сторон."""
+    with _transaction() as connection:
+        row = connection.execute(
+            "SELECT f.* FROM company_files f JOIN company_members m ON m.company_id = f.company_id AND m.member_address = ? "
+            "WHERE f.id = ? AND f.state = 'stored' AND (f.expires_at IS NULL OR f.expires_at > ?) "
+            "AND (f.project_key IS NOT NULL OR f.message_id IS NOT NULL)", (address, file_id, now),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["message_id"] is not None and connection.execute(
+            "SELECT 1 FROM messages x JOIN conversations c ON c.id = x.conversation_id "
+            "JOIN participants p ON p.purpose = c.purpose AND p.id IN (c.participant_low, c.participant_high) "
+            "JOIN company_members m ON m.person = p.person AND m.company_id = ? AND m.member_address = ? "
+            "WHERE x.id = ?", (row["company_id"], address, row["message_id"]),
+        ).fetchone() is None:
+            return None
+        return {"company_id": row["company_id"], "name": row["name"], "size": row["size"], "sha256": row["sha256"]}
+
+
+def purge_files(now: int) -> int:
+    """Сроки хранения: незавершенные и неприложенные загрузки удаляются, просроченные файлы помечаются удаленными.
+
+    Текст сообщения не меняется. Байты стираются после фиксации. Возвращает число затронутых записей.
+    """
+    remove: list[Path] = []
+    with _transaction(write=True, remove=remove) as connection:
+        stale = connection.execute(
+            "DELETE FROM company_files WHERE (state = 'pending' AND created_at <= ?) OR (state = 'stored' "
+            "AND project_key IS NULL AND message_id IS NULL AND stored_at <= ?) RETURNING company_id, id",
+            (now - filelinks.UPLOAD_SECONDS - filelinks.UPLOAD_GRACE_SECONDS, now - filelinks.UNATTACHED_SECONDS),
+        ).fetchall()
+        expired = connection.execute(
+            "UPDATE company_files SET state = 'deleted', deleted_reason = 'expired', deleted_at = expires_at "
+            "WHERE state = 'stored' AND expires_at IS NOT NULL AND expires_at <= ? RETURNING company_id, id", (now,),
+        ).fetchall()
+        for row in (*stale, *expired):
+            remove.append(file_path(row[0], row[1]))
+            remove.append(file_path(row[0], row[1] + ".part"))
+        return len(stale) + len(expired)
+
+
+def file_inventory() -> dict[tuple[str, str], tuple[str, int]]:
+    """Живые записи для уборки каталога: (компания, номер) -> (состояние, время создания)."""
+    with _transaction() as connection:
+        return {(row[0], row[1]): (row[2], row[3]) for row in connection.execute(
+            "SELECT company_id, id, state, created_at FROM company_files WHERE state IN ('pending', 'stored')",
+        )}
+
+
+def _member_view(connection: sqlite3.Connection, company_id: str, address: str | None) -> dict[str, Any] | None:
+    if address is None:
+        return None
+    row = connection.execute(
+        "SELECT member_address, display_name, role FROM company_members WHERE company_id = ? AND member_address = ?",
+        (company_id, address),
+    ).fetchone()
+    return _colleague(row) if row else {"departed": True}
+
+
+def _file_views(
+    connection: sqlite3.Connection, rows: list[sqlite3.Row], reader: str | None,
+) -> list[dict[str, Any]]:
+    """Файлы задачи или сообщения. Живые со ссылкой на час для читающего, удаленные с причиной, кем и когда."""
+    now = int(filelinks.clock())
+    key = _file_key(connection) if reader is not None else None
+    views = []
+    for row in rows:
+        if row["state"] == "pending":
+            continue
+        company_id = row["company_id"]
+        if row["state"] == "deleted" or (row["expires_at"] is not None and row["expires_at"] <= now):
+            deleted = row["state"] == "deleted"
+            view = {"file_id": row["id"], "name": row["name"], "state": "deleted",
+                    "reason": row["deleted_reason"] if deleted else "expired",
+                    "deleted_at": filelinks.stamp(row["deleted_at"] if deleted else row["expires_at"])}
+            if row["deleted_by"] is not None:
+                view["deleted_by"] = _member_view(connection, company_id, row["deleted_by"])
+            views.append(view)
+            continue
+        view = {"file_id": row["id"], "name": row["name"], "state": "stored", "size_bytes": row["size"],
+                "sha256": row["sha256"], "uploaded_by": _member_view(connection, company_id, row["uploader_address"]),
+                "uploaded_at": filelinks.stamp(row["stored_at"]), "expires_at": filelinks.stamp(row["expires_at"])}
+        if key is not None:
+            until = now + filelinks.DOWNLOAD_SECONDS
+            link = filelinks.url(filelinks.DOWNLOAD, filelinks.sign(key, filelinks.DOWNLOAD, row["id"], reader, until))
+            view.update(download_url=link, download_expires_at=filelinks.stamp(until),
+                        commands=filelinks.download_commands(link, row["name"]))
+        views.append(view)
+    return views
+
+
+def _task_files(connection: sqlite3.Connection, company_id: str, project_key: str, number: int,
+                reader: str | None) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT * FROM company_files WHERE company_id = ? AND project_key = ? AND number = ? ORDER BY created_at, id",
+        (company_id, project_key, number),
+    ).fetchall()
+    return _file_views(connection, rows, reader)
+
+
+def _message_files(connection: sqlite3.Connection, message_id: str, reader: str | None) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT * FROM company_files WHERE message_id = ? ORDER BY created_at, id", (message_id,),
+    ).fetchall()
+    return _file_views(connection, rows, reader)
+
+
+def _drop_message_files(connection: sqlite3.Connection, message_id: str, now: int, remove: list[Path]) -> None:
+    """Ответ или подтверждение стирает файлы сообщения вместе с текстом; у отправителя остается пометка."""
+    for row in connection.execute(
+        "UPDATE company_files SET state = 'deleted', deleted_reason = 'answered', deleted_at = ? "
+        "WHERE message_id = ? AND state = 'stored' RETURNING company_id, id", (now, message_id),
+    ).fetchall():
+        remove.append(file_path(row[0], row[1]))

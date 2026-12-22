@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from agent_hub import channels, person, store, texts
+from agent_hub import channels, filelinks, person, store, texts
 
 INVITE_FRAGMENT = "company_invite"
 _DESIGNATION = re.compile(r"([A-Z]+)-([1-9][0-9]*)")
@@ -159,7 +159,8 @@ def read_tasks(owner: str, company_id: str | None, designation: Any) -> dict[str
 
 
 def _task_fields(fields: Any) -> tuple[dict[str, Any], str | None]:
-    if not isinstance(fields, dict) or set(fields) - {"title", "description", "tracker_url", "state", "member_addresses"}:
+    if not isinstance(fields, dict) or set(fields) - {"title", "description", "tracker_url", "state", "member_addresses",
+                                                      "remove_files"}:
         return {}, "task_fields_invalid"
     result = {}
     for key in ("title", "description", "tracker_url"):
@@ -179,6 +180,11 @@ def _task_fields(fields: Any) -> tuple[dict[str, Any], str | None]:
         if addresses is None:
             return {}, "task_members_unavailable"
         result["member_addresses"] = addresses
+    if "remove_files" in fields:
+        removed = fields["remove_files"]
+        if not isinstance(removed, list) or not all(isinstance(item, str) and item for item in removed):
+            return {}, "task_fields_invalid"
+        result["remove_files"] = set(removed)
     return result, None
 
 
@@ -250,3 +256,30 @@ def delete(owner: str, company_id: str) -> dict[str, Any]:
     if answer["deleted"]:
         answer["summary"] = texts.COMPANY_ERRORS["company_deleted"][0]
     return answer
+
+
+# Место под файл: размер и место компании проверяются до загрузки, байты идут по ссылке мимо MCP.
+_BAD_NAME = re.compile(r"[/\\\x00-\x1f\x7f]")
+
+
+def request_upload(owner: str, company_id: str, file_name: Any, size_bytes: Any, designation: Any) -> dict[str, Any]:
+    name = file_name.strip() if isinstance(file_name, str) else ""
+    if not name or len(name) > 255 or _BAD_NAME.search(name) or name in (".", ".."):
+        return _result({"code": "file_name_invalid"}, "reserved")
+    if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+        return _result({"code": "file_size_invalid"}, "reserved")
+    now = int(filelinks.clock())
+    lookup = designation is not None
+    result = store.reserve_file(owner, company_id, _designation(designation) if lookup else None, name, size_bytes, now,
+                                lookup=lookup)
+    if "code" in result:
+        return _result(result, "reserved")
+    until = now + filelinks.UPLOAD_SECONDS
+    token = filelinks.sign(result.pop("key"), filelinks.UPLOAD, result["file_id"], result.pop("member_address"), until)
+    link = filelinks.url(filelinks.UPLOAD, token)
+    return {
+        "reserved": True, **result, "upload_url": link, "upload_expires_at": filelinks.stamp(until), "method": "PUT",
+        "commands": filelinks.upload_commands(link, name), "script_urls": filelinks.script_urls(),
+        "summary": texts.FILE_RESERVED,
+        "next_step": texts.FILE_RESERVED_TASK if result["attached_to"]["kind"] == "task" else texts.FILE_RESERVED_MESSAGE,
+    }

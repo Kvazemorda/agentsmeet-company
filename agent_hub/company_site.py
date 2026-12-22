@@ -214,4 +214,5 @@ def routes() -> list[Route]:
     pages = [Route("/", home), Route("/ru/", home)]
     return [*pages, Route("/join", join, methods=["POST"]),
             _script("route-tasks.zsh"), _script("route-tasks.ps1"),
-            _script("watch.sh"), _script("watch.ps1"), _script("route-tasks.py")]
+            _script("watch.sh"), _script("watch.ps1"), _script("route-tasks.py"),
+            _script("hub-files.zsh"), _script("hub-files.ps1")]
