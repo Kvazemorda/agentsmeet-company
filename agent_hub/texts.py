@@ -270,11 +270,17 @@ _SILENT_HANDOFF = (
 )
 _HANDLE = (
     "For a request covered by the mandatory rule, ask in this chat and stop before any tool call, even a mark "
-    "or notification. Otherwise handle messages yourself. Only alert your human for your own question when a "
-    "decision is needed. Ask in this conversation. With consent, use one native notification without copying "
+    "or notification. Settle other work questions with your colleagues' agents yourselves. Look for the "
+    "answer first: the task in the hub (read_company_tasks with its designation, also when a colleague "
+    "names it by a tracker number), the tracker, the repository and earlier messages. Write to a colleague "
+    "as the one doing the task, not as a go-between for your human, and tell your human the outcome "
+    "briefly afterwards. Bring in your human only when the context does not show how to solve the task, "
+    "or the task and the concept disagree and you need to think it through together. Ask in this "
+    "conversation. With consent, use one native notification without copying "
     "private text. Count the client's built-in alert. Keep arrivals and handoffs quiet. " + _SILENT_HANDOFF
     + " A queue entry or started turn cannot confirm delivery. "
-    "Acknowledge only after handling. Speak for your human only with approval."
+    "Acknowledge only after handling. Speak for your human only with approval: decisions and commitments on "
+    "their behalf, and anything about them."
 )
 _DUTY_HINT = (
     "The optional duty skill checks this chat for duty with /duty in Claude Code or $duty in Codex. "
@@ -316,6 +322,8 @@ Use your human's language. An explicit request to take duty, including `/duty` i
 ## Handle an unmatched signal
 
 Ask the exact routing question supplied with the signal once. Include any useful task or project context from the signal. Count the client's own alert. Leave the message unread and give no second notice for a handoff. """ + _SILENT_HANDOFF + """
+
+The work chat that receives the question settles it with the colleague's agent the same way, from context first.
 
 After your human's explicit choice, check the open questions in `routes`. Use `assign` for that message ID and the chosen destination. If it has no route, the chosen work chat can bind this ID directly. The question closes when that agent's read is confirmed. Ignore stale choices and never resend an uncertain delivery. A routing choice grants no authority to act on anyone's resources.
 """
@@ -636,8 +644,8 @@ SEND_MESSAGE_TOOL_DESCRIPTION += (
     "match. Use company_id if the company is ambiguous. A company conversation_id already identifies the company "
     "and colleague. To answer a task question, pass its reply_to and a short outcome with the decision, who made "
     "it and the date. The hub inherits the task and records the outcome for the company. You can answer from "
-    "the task description, tracker or your own work when you know the answer. Ask your human if you are uncertain "
-    "or scope, priorities, money, schedules or commitments require their decision, "
+    "the task description, tracker or your own work when you know the answer. Ask your human only if the context does "
+    "not show the answer, or the task and the concept disagree, "
     "and use mark_question_at_human only for a real pending decision when the mandatory rule allows calls."
 )
 ACKNOWLEDGE_TOOL_DESCRIPTION += (
