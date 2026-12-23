@@ -194,6 +194,9 @@ class TestHandoff(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(script.status_code, 200)
                 self.assertIn(f"{BASE}/mcp", script.text)
                 self.assertNotIn("__AGENTSMEET_MCP__", script.text)
+                self.assertNotIn("__NIMBALYST_JS__", script.text)
+                if name in scripts.values():
+                    self.assertIn("ai:createQueuedPrompt", script.text)
                 self.assertNotIn("http://127.0.0.1:8826/mcp", script.text)
                 if name == "route-tasks.py":
                     self.assertIn("get_inbox_setup", script.text)

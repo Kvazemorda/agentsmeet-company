@@ -128,6 +128,7 @@ async def join(request: Request) -> JSONResponse:
     return JSONResponse(result, headers=headers)
 
 SITE_DIR = Path(__file__).resolve().parent.parent / "site"
+NIMBALYST_JS = (Path(__file__).resolve().parent / "nimbalyst.js").read_text(encoding="utf-8")
 
 
 async def home(request: Request) -> HTMLResponse:
@@ -203,6 +204,8 @@ def _script(name: str) -> Route:
             # These two templates put the URL in single quotes.
             escaped = PUBLIC_URL.replace("'", "''" if name.endswith(".ps1") else "'\\''")
             source = source.replace("__AGENTSMEET_MCP__", escaped + "/mcp")
+            # One shared Nimbalyst fragment for both shells.
+            source = source.replace("__NIMBALYST_JS__", NIMBALYST_JS.rstrip("\n"))
         else:
             source = source.replace("http://127.0.0.1:8826", PUBLIC_URL)
         return PlainTextResponse(source)

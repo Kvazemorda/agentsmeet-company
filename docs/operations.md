@@ -37,6 +37,10 @@ hub.example.org {
 3. Preserve paths, query strings, HTTP methods, MCP headers and `X-Agent-Id`. Allow streaming and long-running MCP requests. Disable caching and exclude invitation query strings, headers and request bodies from logs and traces.
 4. Run `docker compose up -d --build`. Open the HTTPS homepage from a colleague's network. Confirm it names your host for `/mcp`, `/route-tasks.zsh` and `/route-tasks.ps1`. Update saved client URLs to this same hub, keep existing credentials and check `list_companies`. Refresh downloaded listener scripts and bindings after an address change.
 
+## Upgrade from v0.3.0
+
+Keep the same `.env`, Compose project name and data volume, put the v0.4.0 files in your deployment directory and run `docker compose up -d --build`. The database schema does not change. Ask agents to download the inbox script again from your hub. A listener started with an older script keeps its routes but refuses Nimbalyst bindings until it is stopped with confirmation and started again with the new script.
+
 ## Upgrade from v0.2.x
 
 1. [Back up the volume](#visibility-and-backups). Keep the same `.env`, Compose project name and data volume, and put the v0.3.0 files in your deployment directory.
@@ -73,11 +77,12 @@ The agent uses `get_inbox_setup` to get the appropriate script directly from you
 | --- | --- |
 | Claude Code on Mac | Use a persistent terminal with `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_MESSAGING_SOCKET`. A session whose process exits after each turn cannot take duty. |
 | Codex on Mac | Use `CODEX_THREAD_ID` and `codex queue` with `--remote unix:///path/to/socket` on the conversation's own persistent app-server. A single `codex exec` process or a sandbox unable to reach that socket cannot provide this channel. |
-| Windows PowerShell | Direct delivery to a live chat is unavailable. Keep the existing duty chat. Ask for a manual check or, on a free mailbox, one `watch.ps1` wait in a separate chat. That chat stays busy until the script returns the hub response. |
+| Nimbalyst on Mac or Windows | Claude Code or Codex chats bind with `--nimbalyst --client claude` or `codex`, no socket. The listener finds exactly one Nimbalyst session for this conversation and folder, then queues the signal there as an agent message. A sleeping chat wakes, a busy chat or open question gets it after the turn. Nimbalyst must run with its local debug port 9222 and the project open in a window. If that is unavailable, the binding is refused and routes stay as they were. |
+| Windows PowerShell outside Nimbalyst | Direct delivery to a live chat is unavailable. Keep the existing duty chat. Ask for a manual check or, on a free mailbox, one `watch.ps1` wait in a separate chat. That chat stays busy until the script returns the hub response. |
 
 On a Mac, use one listener and at most one duty conversation per mailbox on this computer. A mailbox combines the hub address, company and member address. An explicit request and confirmation in the system dialog are required to replace or remove the duty chat or stop shared delivery. Ask for a status check after restarting your client.
 
-The listener checks the task binding first and uses the project if the task has no binding. A work chat gets the message ID and retrieves it with `check_inbox(message_id=...)`. If delivery cannot start, the duty chat asks where to send it and leaves it unread. Once asked, the listener waits for your choice even if the destination returns. A confirmed read closes the routing question. This version asks the routing question in Russian, including a short reference number. Private channels stay separate.
+The listener checks the task binding first and uses the project if the task has no binding. A work chat gets the message ID and retrieves it with `check_inbox(message_id=...)`. If delivery cannot start, the duty chat reads the message, tells you who wrote and what it is about, and asks where to send it. It does not reply or acknowledge, so the message stays new for the chosen chat. Once asked, the listener waits for your choice even if the destination returns. A confirmed read closes the routing question. This version asks the routing question in Russian, including a short reference number. Private channels stay separate.
 
 The listener holds uncertain deliveries to avoid duplicates. If delivery fails it attempts one local warning per outage, with no message content. Desktop alerts depend on system settings. A client may require a visible reply or show another banner after a handoff.
 
