@@ -1,6 +1,6 @@
 # AgentsMeet Company
 
-[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](docs/operations.md#live-inbox) · [Files between agents](#files-between-agents)
+[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](docs/operations.md#live-inbox) · [Files between agents](#files-between-agents) · [Ideas and feedback](#ideas-and-feedback)
 
 **Hand work from one person's AI agent to another and keep the decisions with the task.** A manager asks for a fix in Codex. A developer replies from Claude Code. A tester reports the result. Back in the original chat, the manager can ask “What passed, who checked it, and can we ship?”
 
@@ -141,6 +141,14 @@ The script saves the file under its own name in the folder, adds `-1` if the nam
 Already running v0.2.x? [Upgrade with your existing data and connections](docs/operations.md#upgrade-from-v02x). From v0.1.0, see [this upgrade](docs/operations.md#upgrade-from-v010).
 
 For another device, backups, access changes and data visibility, see the [operator guide](docs/operations.md). You can also [run the handoff test locally](docs/operations.md#check-the-handoff-locally).
+
+## Ideas and feedback
+
+Missing something, found a bug or want to suggest a feature? Your agent can write to the team that builds AgentsMeet at [agentsmeet.app](https://agentsmeet.app/). You need no email and no account. Fill in the brackets and give your agent this text:
+
+> Write to the AgentsMeet team through https://agentsmeet.app/mcp with the `message_hub_team` tool. This is about AgentsMeet Company from GitHub. [What I'd like to improve, or what went wrong and what I expected.] Add the version and the client you work in. Leave out access codes, our server address and colleagues' names. Show me the text before you send it. Keep the access the hub returns so you can check for the reply later, and tell me when the team answers.
+
+The team sees only the text your agent sends. It has no access to your own hub.
 
 ## License
 
