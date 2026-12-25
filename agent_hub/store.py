@@ -25,6 +25,7 @@ DEFAULT_PATH = Path(__file__).resolve().parent.parent / "data" / "hub.db"
 SCHEMA_VERSION = 2
 CHANNEL = "direct"
 COMPANY_PREFIX = "company:"
+HUB_PERSON = "hub-team"   # служебный отправитель проб доставки, в составе компаний его нет
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS agents (ref TEXT PRIMARY KEY)",
@@ -322,8 +323,11 @@ def create_link_code(person: str, code_ref: str, expires_at: int) -> None:
         )
 
 
-def link_agent(ref: str, code_ref: str, now: int) -> dict[str, Any]:
-    """Связать новый доступ с человеком, выдавшим код. Код срабатывает один раз."""
+def link_agent(ref: str, code_ref: str, now: int, *, new_agent: bool = False) -> dict[str, Any]:
+    """Связать новый доступ с человеком, выдавшим код. Код срабатывает один раз.
+
+    С new_agent отпечаток нового доступа записывается в той же транзакции и только при действующем коде.
+    """
     with _transaction(write=True) as connection:
         code = connection.execute(
             "SELECT person, expires_at FROM agent_link_codes WHERE code_ref = ?", (code_ref,),
@@ -333,11 +337,14 @@ def link_agent(ref: str, code_ref: str, now: int) -> dict[str, Any]:
         if code["expires_at"] <= now:
             connection.execute("DELETE FROM agent_link_codes WHERE code_ref = ?", (code_ref,))
             return {"code": "link_code_expired"}
-        caller = _resolve(connection, ref)
-        if caller == code["person"]:
-            return {"code": "link_code_same_participant"}
-        if caller != ref or _has_own_data(connection, caller):
-            return {"code": "link_agent_has_data"}
+        if new_agent:
+            connection.execute("INSERT INTO agents (ref) VALUES (?)", (ref,))
+        else:
+            caller = _resolve(connection, ref)
+            if caller == code["person"]:
+                return {"code": "link_code_same_participant"}
+            if caller != ref or _has_own_data(connection, caller):
+                return {"code": "link_agent_has_data"}
         connection.execute("INSERT INTO agent_links (ref, person) VALUES (?, ?)", (ref, code["person"]))
         connection.execute("DELETE FROM agent_link_codes WHERE code_ref = ?", (code_ref,))
         return {}
@@ -802,6 +809,66 @@ def _channels(connection: sqlite3.Connection, person: str) -> list[dict[str, Any
     ]
 
 
+def test_message(
+    person: str, company_id: str, designation: tuple[str, str] | None, text: str, *, lookup: bool,
+) -> dict[str, Any]:
+    """Проба доставки от хаба в рабочий ящик участника, одной транзакцией.
+
+    Отправитель служебный участник HUB_PERSON, которого нет в составе компании. С обозначением проба идет по задаче
+    видом answer: так она проходит маршрут задачи и подтверждается без ответа с итогом. Прежняя неподтвержденная проба
+    закрывается, поэтому в ящике их не больше одной.
+    """
+    wake: set[str] = set()
+    with _transaction(write=True, wake=wake) as connection:
+        if _company_member(connection, person, company_id) is None:
+            return _company_unavailable(connection, person, company_id)
+        task = None
+        if lookup:
+            resolved = _resolve_company_task(connection, person, company_id, designation)
+            if "code" in resolved:
+                return resolved
+            task = resolved["task"]
+        purpose = COMPANY_PREFIX + company_id
+        hub_id = _participant(connection, HUB_PERSON, purpose)
+        low, high = sorted((_participant(connection, person, purpose), hub_id))
+        conversation = connection.execute(
+            "SELECT id FROM conversations WHERE purpose = ? AND participant_low = ? AND participant_high = ?",
+            (purpose, low, high),
+        ).fetchone()
+        if conversation is None:
+            conversation_id = f"{purpose}:{_id()}"
+            connection.execute(
+                "INSERT INTO conversations (id, purpose, participant_low, participant_high) VALUES (?, ?, ?, ?)",
+                (conversation_id, purpose, low, high),
+            )
+        else:
+            conversation_id = conversation["id"]
+            connection.execute("UPDATE conversations SET blocked = 0 WHERE id = ?", (conversation_id,))
+            connection.execute(
+                "UPDATE messages SET body = NULL, received = 1 WHERE conversation_id = ? AND sender = ? AND received = 0",
+                (conversation_id, hub_id),
+            )
+        message_id = _insert_message(connection, conversation_id, hub_id, None, text)
+        result = {"company_id": company_id, "conversation_id": conversation_id, "message_id": message_id}
+        if task is not None:
+            connection.execute(
+                "INSERT INTO company_task_messages (message_id, company_id, project_key, number, kind) "
+                "VALUES (?, ?, ?, ?, 'answer')", (message_id, company_id, task["project_key"], task["number"]),
+            )
+            result["task"] = _work_task_summary(task)
+        wake.add(person)
+        return result
+
+
+def _departed_or_hub(connection: sqlite3.Connection, conversation: sqlite3.Row) -> dict[str, Any]:
+    """Собеседник не из состава компании: сам хаб с пробой доставки или ушедший коллега."""
+    hub = connection.execute(
+        "SELECT 1 FROM participants WHERE id IN (?, ?) AND person = ?",
+        (conversation["participant_low"], conversation["participant_high"], HUB_PERSON),
+    ).fetchone()
+    return {"hub": True, "display_name": "This hub"} if hub else {"departed": True}
+
+
 def _company_conversations(
     connection: sqlite3.Connection, person: str, *, conversation: sqlite3.Row | None = None,
     company_id: str | None = None, task: sqlite3.Row | None = None, scope: str = "all",
@@ -825,7 +892,7 @@ def _company_conversations(
             continue
         peer = _company_peer(connection, company, row)
         own_contact = _colleague(own)
-        peer_contact = _colleague(peer) if peer is not None else {"departed": True}
+        peer_contact = _colleague(peer) if peer is not None else _departed_or_hub(connection, row)
         query = (
             "SELECT m.*, a.company_id, a.kind, a.at_human, t.project_key, t.number, t.title, t.state, t.tracker_url, "
             "p.name AS project_name, o.answer_id FROM messages m "
@@ -1050,6 +1117,20 @@ def list_companies(owner: str) -> list[dict[str, Any]]:
         return [_company_summary(row) for row in connection.execute(
             _COMPANY_ACCESS + " WHERE m.person = ? ORDER BY m.seq", (owner,),
         )]
+
+
+def support_contacts(person: str, addresses: tuple[str, ...], company_id: str | None = None) -> list[dict[str, Any]]:
+    """Коллеги человека с адресами поддержки, без него самого: себе агент написать не может."""
+    if not addresses:
+        return []
+    query = (
+        "SELECT c.name AS company_name, peer.* FROM company_members own JOIN company_members peer USING (company_id) "
+        "JOIN companies c ON c.id = own.company_id WHERE own.person = ? AND peer.person <> own.person "
+        f"AND peer.member_address IN ({','.join('?' * len(addresses))}) AND (? IS NULL OR own.company_id = ?) ORDER BY own.seq"
+    )
+    with _transaction() as connection:
+        return [{"company_id": row["company_id"], "company_name": row["company_name"], **_colleague(row)}
+                for row in connection.execute(query, (person, *addresses, company_id, company_id))]
 
 
 def get_company(owner: str, company_id: str) -> dict[str, Any]:

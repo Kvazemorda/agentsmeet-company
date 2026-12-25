@@ -1,12 +1,16 @@
 #!/bin/zsh -f
 # One local receiver for a company membership on macOS. See get_inbox_setup.
-# Only listen needs hub access. Other operations use the local registry.
+# install keeps it running after every sign-in, uninstall removes it again.
+# Only install and listen need hub access. Other operations use the local registry.
 emulate -R zsh
 setopt NO_RCS PIPE_FAIL EXTENDED_GLOB
 unsetopt XTRACE
 umask 077
 zmodload zsh/system zsh/datetime zsh/stat zsh/net/socket zsh/zselect || exit 1
 HUB='__AGENTSMEET_MCP__'
+SELF=${0:A}
+DUTY_ALERT='Дежурство требует внимания. Попросите агента проверить состояние дежурства'
+MESSAGE_ALERT='Пришло рабочее сообщение. Попросите агента проверить входящие'
 
 fail() { print -ru2 -- "agentsmeet: $*"; return 1 }
 pause_listener() { zselect -t $(( $1 * 100 )) || : }
@@ -51,7 +55,8 @@ function rpc(tool, company, member) {
         if ((p && !/^[A-Z]+$/.test(p)) || (t && (!/^[A-Z]+-[1-9][0-9]*$/.test(t) || t.split('-')[0]!==p))) continue
         rows[m.message_id] = [t,p]
     }
-    return encode({nonempty:data.new_messages.length>0,rows})
+    // Every new message of this mailbox is listed, so a complete reply also shows what is already settled.
+    return encode({nonempty:data.new_messages.length>0,complete:Object.keys(rows).length===data.new_messages.length,rows})
 }
 
 // Only a correlated tool call and its own successful result count as reading.
@@ -68,6 +73,13 @@ function readOK(raw, mid, company, member) {
     return raw.found===true && m && m.message_id===mid && m.company_id===company &&
         m.recipient && m.recipient.member_address===member
 }
+// A client loads the hub's tools only after a restart. In the conversation that has just joined
+// the agent reads over HTTP from its shell and prints any part of the reply it likes. So a command
+// that names check_inbox and this message counts, unless it failed or found nothing.
+function shellOK(raw) {
+    const text=typeof raw==='string' ? raw : encode(raw || '')
+    return !!text.trim() && !/found\W{1,6}false|exit(ed with|_code)\D{1,8}[1-9]/i.test(text)
+}
 function receipt(rec, mid, company, member) {
     const meta=fs.attributesOfItemAtPathError(rec.history,null)
     const identity=ObjC.unwrap(meta.objectForKey($.NSFileSystemNumber))+':'+ObjC.unwrap(meta.objectForKey($.NSFileSystemFileNumber))
@@ -82,15 +94,27 @@ function receipt(rec, mid, company, member) {
     // A writer can still be appending the final JSON record.
     const rows=bytes.split('\n')
     rows.pop()
-    let active=false, asked=false, call=null
+    // Reading alone delivers to a work session. A duty turn also has to say something
+    // to the human after reading, in any words, and then finish.
+    let active=false, read=false, said=false, earlier=''
+    const calls=Object.create(null)
     function matchSignal(value) {
         return value.includes('ticket='+rec.ticket) && value.includes('message_id='+mid+'.')
     }
     function inspectCall(name,args,id) {
         if (typeof args==='string') { try { args=JSON.parse(args) } catch (_) { return } }
-        if (!rec.duty && id && /(^|__)check_inbox$/.test(name) && args && args.message_id===mid) call=id
+        if (!id || !args) return
+        if (/(^|__)check_inbox$/.test(name)) { if (args.message_id===mid) calls[id]='tool' }
+        else if (!/__/.test(name) && ['check_inbox',mid].every(v=>encode(args).includes(v))) calls[id]='shell'
     }
-    const question='Куда направить сообщение №'+rec.ticket+'?'
+    function delivered(id,output) {
+        return own(calls,id) && (calls[id]==='shell' ? shellOK(output) : readOK(output,mid,company,member))
+    }
+    function tell(text) {
+        if (!text || !text.trim()) return
+        if (read) said=true
+        else earlier=text
+    }
     for (const line of rows) {
         if (!line) continue
         const row=JSON.parse(line), p=row.payload || {}
@@ -109,28 +133,39 @@ function receipt(rec, mid, company, member) {
             }
             if (!active) continue
             if (event && ['turn_aborted','task_aborted','error'].includes(p.type)) return 'aborted'
-            if ((event && p.type==='agent_message') || (message && p.role==='assistant')) asked=text.includes(question)
-            if (event && (p.type==='task_complete' || p.type==='turn_complete'))
-                return rec.duty && (p.last_agent_message ? p.last_agent_message.includes(question) : asked) ? 'ok':'aborted'
+            if ((event && p.type==='agent_message') || (message && p.role==='assistant')) tell(text)
+            if (event && (p.type==='task_complete' || p.type==='turn_complete')) {
+                if (p.last_agent_message!==earlier) tell(p.last_agent_message)
+                return rec.duty && said ? 'ok':'aborted'
+            }
             if (item && p.type==='function_call') inspectCall(p.name,p.arguments,p.call_id)
-            if (item && call && p.type==='function_call_output' && p.call_id===call && readOK(p.output,mid,company,member)) return 'ok'
+            if (item && p.type==='function_call_output' && delivered(p.call_id,p.output)) {
+                if (!rec.duty) return 'ok'
+                read=true
+            }
             continue
         }
         const m=row.message || {}, blocks=Array.isArray(m.content) ? m.content : []
         const text=typeof m.content==='string' ? m.content : blocks.filter(b=>b.type==='text').map(b=>b.text).join('')
         if (row.type==='user' && !blocks.some(b=>b.type==='tool_result')) {
+            // The client adds such rows itself, for example the text of a skill.
+            if (active && row.isMeta) continue
             if (active) return 'aborted'
             active=matchSignal(text)
         }
         if (!active) continue
         if (row.type==='assistant') {
             for (const b of blocks) if (b.type==='tool_use') inspectCall(b.name,b.input,b.id)
-            if (rec.duty && text.includes(question) && m.stop_reason==='end_turn') return 'ok'
             if (row.isApiErrorMessage) return 'aborted'
+            tell(text)
+            // One reply can span several rows. A thinking row carries end_turn before its text row.
+            if (rec.duty && m.stop_reason==='end_turn' && blocks.some(b=>b.type==='text')) return said ? 'ok':'aborted'
         }
-        if (row.type==='user' && call) {
-            for (const b of blocks) if (b.type==='tool_result' && b.tool_use_id===call && !b.is_error &&
-                    readOK(b.content,mid,company,member)) return 'ok'
+        if (row.type==='user') {
+            for (const b of blocks) if (b.type==='tool_result' && !b.is_error && delivered(b.tool_use_id,b.content)) {
+                if (!rec.duty) return 'ok'
+                read=true
+            }
         }
     }
     return 'waiting'
@@ -147,9 +182,21 @@ function run(args) {
     }
     if (op==='fields') {
         const t=JSON.parse(x)
-        if (!t.allow_history) throw Error('History permission needed')
+        if (!t.allow_history && t.kind!=='notify') throw Error('History permission needed')
         return [t.client,t.id,t.profile,t.cwd,t.socket,t.exe,t.pid,t.start,t.history,t.inode,t.kind,t.nid]
             .map(v=>v || '-').join('\t')
+    }
+    // TASK-049. A system notification holds duty where no conversation can be woken.
+    if (op==='notify_target') return encode({kind:'notify',client:'notify',id:'notify',profile:'-',cwd:'-',socket:'-',exe:'-'})
+    if (op==='linked') {
+        const reply=input()
+        return reply.status==='linked' && clean(reply.agent_id) ? 'ok\t'+reply.agent_id : clean(reply.code) ? reply.code : 'refused'
+    }
+    if (op==='plist') {
+        const [file,label,path,...command]=a
+        const entry=$({Label:label,ProgramArguments:command,RunAtLoad:true,EnvironmentVariables:{PATH:path}})
+        if (!entry.writeToFileAtomically(file,true)) throw Error('Autostart write failed')
+        return 'ok'
     }
     // TASK-047. A Nimbalyst route names one app session, its provider session and project.
     if (op==='ntarget') {
@@ -204,6 +251,11 @@ function run(args) {
         if (s.cwd!==y || s.kind!=='interactive' || !s.startedAt) throw Error('Unavailable session')
         return String(s.pid)+' '+String(s.startedAt)
     }
+    if (op==='folder') {
+        const sessions=input().filter(r=>r.sessionId && r.sessionId.toLowerCase()===x && r.cwd)
+        if (sessions.length!==1) throw Error('Unknown session')
+        return sessions[0].cwd
+    }
     if (op==='history') return JSON.parse(x).history
     if (op==='packet') {
         const event=uuid()
@@ -221,9 +273,13 @@ function run(args) {
     const runtime=read(listener+'.json')
     if (op==='native') return String(runtime.listener_version===3)
     if (op==='nfeature') return String(runtime.nimbalyst===true)
+    if (op==='notifies') return String(runtime.notify===true)
+    if (op==='script') return runtime.script || '-'
+    if (op==='progress') return (runtime.run || '-')+'\t'+(runtime.state || '-')
     if (op==='pid') return String(runtime.state==='stopped' ? 0 : (runtime.pid || 0))
     if (op==='publish') {
-        write(listener+'.json',{listener_version:3,nimbalyst:true,pid:Number(x),run:y,state:z,last_contact:Number(w),company_id:company,hub:a[4]})
+        write(listener+'.json',{listener_version:3,nimbalyst:true,notify:true,script:a[5],pid:Number(x),run:y,state:z,
+            last_contact:Number(w),company_id:company,hub:a[4]})
         return 'ok'
     }
     if (op==='detached') return String(runtime.pid===Number(x) && ['listening','reconnecting'].includes(runtime.state))
@@ -245,7 +301,9 @@ function run(args) {
         for (const k of Object.keys(details)) if (journal[k]==='uncertain' && details[k].wait) counts.waiting++
         return encode({running:x==='yes',legacy:x==='yes' && runtime.listener_version!==3,state:x==='yes'?(runtime.state || 'checking'):'stopped',
             pid:runtime.pid,last_contact:runtime.last_contact,alert:!!detail.alert,
-            notification_error:!!detail.notification_error,counts,questions:questions()})
+            notification_error:!!detail.notification_error,counts,questions:questions(),access:y,autostart:z,
+            notify:x!=='yes' || runtime.notify===true,
+            ...(w ? {installed:w==='yes'} : {}),...(w==='code' ? {needs:'code'} : {}),...(a[4] ? {note:a[4]} : {})})
     }
     if (op==='version') {
         const t=routes[x]
@@ -269,7 +327,7 @@ function run(args) {
             if (target) target.selected=mid
         }
         const old=routes[route]
-        if (target && old && (old.id!==target.id || old.client!==target.client || old.profile!==target.profile) &&
+        if (target && old && old.kind!=='notify' && (old.id!==target.id || old.client!==target.client || old.profile!==target.profile) &&
                 replace!=='yes') return 'already bound'
         detail.version=uuid()
         write(detailFile,detail)
@@ -307,8 +365,22 @@ function run(args) {
         }
         write(detailFile,detail)
     }
+    // TASK-049. A message the hub no longer lists as new was read, answered or taken to the human.
+    function reconcile(rows) {
+        let settled=false, moved=false
+        for (const mid of Object.keys(journal)) {
+            if (!['uncertain','duty'].includes(journal[mid]) || own(rows,mid)) continue
+            journal[mid]='sent'
+            delete details[mid]
+            settled=true
+            if (routes['@message:'+mid]) { delete routes['@message:'+mid]; moved=true }
+        }
+        if (moved) write(tableFile,routes)
+        if (settled) { write(journalFile,journal); write(detailFile,detail) }
+    }
     if (op==='plan') {
         const snapshot=input()
+        if (snapshot.complete===true) reconcile(snapshot.rows)
         const todo=[]
         for (const mid of Object.keys(snapshot.rows)) {
             const [t,p]=snapshot.rows[mid], previous=journal[mid] || 'pending'
@@ -345,9 +417,10 @@ function run(args) {
         let prompt='AgentsMeet ('+hub+'), company_id='+company+', '+(label==='-'?'no task':label)+
             ', ticket='+ticket+', message_id='+mid+'. If waiting for resource-owner approval, keep waiting without calls. '
         if (rec.duty) prompt+='No working session is available. Read only check_inbox(message_id="'+mid+'") on this company hub. '+
-            'Stop if found=false. Tell your human in a few lines who wrote and what it is about and asks, then ask exactly '+
-            '“Куда направить сообщение №'+ticket+'?” once and wait. Do not answer or acknowledge it: it stays new until the chosen '+
+            'Stop if found=false. Tell your human in a few lines who wrote and what it is about and asks, then ask once, in your own words, '+
+            'which task or project it belongs to, and wait. Do not answer or acknowledge it: it stays new until the chosen '+
             'work agent reads it. For a request to act on resources only retell it and ask, with no further calls. '+
+            'A delivery test from the hub needs no destination: acknowledge it with acknowledge_message and say that delivery works. '+
             'After their choice, use route-tasks.zsh assign --message-id='+mid+' with the chosen task or project and this membership.'
         else prompt+='Read only check_inbox(message_id="'+mid+'") on this company hub. Stop if found=false. '+
             'Handle it quietly. Only a new decision from your human warrants a visible response. '+
@@ -394,6 +467,7 @@ function run(args) {
         write(detailFile,detail)
         return 'ok'
     }
+    if (op==='notified') { journal[x]='sent'; write(journalFile,journal); return 'ok' }
     if (op==='pending') {
         if (!own(journal,x)) {journal[x]='pending'; write(journalFile,journal)}
         return 'ok'
@@ -583,6 +657,17 @@ lock_table() {
 }
 unlock_table() { zsystem flock -u "$tablefd"; tablefd='' }
 
+# After a restart or a power cut a recorded number can belong to a new process.
+# Its owner is only a process that had started before the record was written.
+recorded_alive() {
+    local started
+    local -A info
+    [[ $1 == <1-> ]] && kill -0 "$1" 2>/dev/null || return 1
+    started=$(LC_ALL=C /bin/ps -p "$1" -o lstart=) || return 1
+    started=$(LC_ALL=C strftime -r '%a %b %e %T %Y' "$started" 2>/dev/null) && zstat -H info "$2" 2>/dev/null || return 0
+    (( started <= info[mtime] + 1 ))
+}
+
 # Both the legacy lock and the recorded process are checked. An uncertain
 # result must not be treated as permission to start a second listener.
 receiver_present() {
@@ -590,7 +675,7 @@ receiver_present() {
     acquire "$listener.lock" 0 checkfd || return 0
     zsystem flock -u "$checkfd"
     previous=$(json pid) || return 0
-    [[ $previous == <1-> ]] && kill -0 "$previous" 2>/dev/null
+    recorded_alive "$previous" "$listener.json"
 }
 
 legacy_running() {
@@ -609,14 +694,14 @@ old_watch_present() {
     if [[ -s $listener.watch ]]; then
         oldpid=$(<"$listener.watch")
         [[ $oldpid == <1-> ]] || return 0
-        kill -0 "$oldpid" 2>/dev/null && return 0
+        recorded_alive "$oldpid" "$listener.watch" && return 0
     fi
     for dir in "${TMPDIR:-/tmp}" /tmp; do
         for pidfile in "$dir"/agentsmeet-watch-*/pid(N); do
             [[ -O "$pidfile" ]] || continue
             oldpid=$(<"$pidfile") || return 0
             [[ $oldpid == <1-> ]] || return 0
-            kill -0 "$oldpid" 2>/dev/null || continue
+            recorded_alive "$oldpid" "$pidfile" || continue
             if [[ -s ${pidfile:h}/mailboxes ]]; then
                 /usr/bin/grep -Fxq "$key" "${pidfile:h}/mailboxes"
                 (( $? == 1 )) && continue
@@ -640,7 +725,7 @@ claim_receiver() {
             return 1
         fi
         oldpid=$(json pid) || return 1
-        if [[ $oldpid == <1-> ]] && kill -0 "$oldpid" 2>/dev/null; then
+        if recorded_alive "$oldpid" "$listener.json"; then
             fail 'A previous listener may still be running. Check its status before starting another.'
             return 1
         fi
@@ -674,7 +759,35 @@ confirm_change() {
 }
 
 notify_failure() {
-    /usr/bin/osascript -e 'display notification "Дежурство требует внимания. Попросите агента проверить состояние дежурства" with title "AgentsMeet"' >/dev/null 2>&1
+    /usr/bin/osascript -e 'on run args' -e 'display notification (item 1 of args) with title "AgentsMeet"' -e 'end run' \
+        -- "$1" >/dev/null 2>&1
+}
+
+# TASK-049. The listener's own access lives only in the login Keychain. The command
+# goes through stdin, so the value never appears in the process list.
+vault_write() {
+    print -r -- "add-generic-password -U -s agentsmeet-listener -a $1 -w $2" | /usr/bin/security -i >/dev/null 2>&1
+}
+vault_read() { /usr/bin/security find-generic-password -s agentsmeet-listener -a "$1" -w 2>/dev/null; }
+vault_delete() {
+    /usr/bin/security delete-generic-password -s agentsmeet-listener -a "$1" >/dev/null 2>&1
+    (( $? == 0 || $? == 44 ))   # 44: there was no such entry
+}
+
+vault_save() {
+    [[ $2 =~ '^[A-Za-z0-9_-]+$' ]] && vault_write "$1" "$2" && [[ $(vault_read "$1") == "$2" ]]
+}
+
+# The entry loads at every sign-in. No KeepAlive: an agreed stop must hold until then.
+autostart_load() { /bin/launchctl bootstrap "gui/$EUID" "$1" >/dev/null 2>&1; }
+autostart_unload() {
+    local n
+    /bin/launchctl bootout "gui/$EUID/${1:t:r}" >/dev/null 2>&1
+    for n in {1..50}; do
+        /bin/launchctl print "gui/$EUID/${1:t:r}" >/dev/null 2>&1 || return 0
+        zselect -t 10 || :
+    done
+    return 1
 }
 
 # Keep credentials and the calling chat's environment out of client processes.
@@ -759,6 +872,7 @@ resolve_target() {
     parts=("${(@ps:\t:)fields}")
     (( ${#parts} == 12 )) || return 1
     client=$parts[1] id=$parts[2] profile=$parts[3] location=$parts[4] endpoint=$parts[5] exe=$parts[6] pid=$parts[7]
+    if [[ $parts[11] == notify ]]; then print -r -- "$raw"; return 0; fi
     if [[ $parts[11] == nimbalyst ]]; then
         [[ -d "$profile" && -d "$location" && ( $client == claude || $client == codex ) ]] || return 1
         nimbalyst_target "$raw" "$client" "$id" "$profile" "$location" "$parts[12]"
@@ -839,7 +953,7 @@ send_signal() {
 }
 
 binding() {
-    local target='' from='' previous fields oldclient oldid challenge='' outcome probe row route
+    local target='' from='' folder previous fields oldclient oldid challenge='' outcome probe row route
     local -a version
     local -a available snapshot
 
@@ -879,7 +993,15 @@ binding() {
         unlock_table
     }
 
-    if [[ $action == bind ]]; then
+    if [[ $action == bind && $notify == yes ]]; then
+        [[ $scope == @duty && $nimbalyst == no && -z $client ]] || { fail 'A notification can only hold duty: bind --duty --notify, without a client.'; return 1; }
+        if receiver_present && [[ $(json notifies) != true ]]; then
+            fail 'The running listener predates notifications. Routes are unchanged. With your human'"'"'s consent stop it (stop --replace), run install with this script, then bind again.'
+            return 1
+        fi
+        client=notify id=notify
+        previous=$(json notify_target) || return 1
+    elif [[ $action == bind ]]; then
         [[ $history_allowed == yes ]] || { fail 'Ask for permission to check new records in this conversation, then use --allow-history.'; return 1; }
         [[ $client == claude || $client == codex ]] || { fail 'Expected --client claude or codex.'; return 1; }
         if [[ $nimbalyst == yes ]]; then
@@ -908,7 +1030,10 @@ binding() {
             id=${id:l}
             [[ "$id" =~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' ]] || { fail 'Expected a complete session UUID and a persistent channel.'; return 1; }
             exe=${exe:-${commands[$client]}}
-            previous=$(json target "$client" "$id" "${profile:A}" "${PWD:A}" "$endpoint" "$exe") || return 1
+            # The agent may have stepped out of its chat's folder. The client's own list still names it.
+            [[ $client == claude && -n $exe ]] && folder=$(client_command "CLAUDE_CONFIG_DIR=${profile:A}" / "$exe" agents --json |
+                json folder "$id") || folder=${PWD:A}
+            previous=$(json target "$client" "$id" "${profile:A}" "$folder" "$endpoint" "$exe") || return 1
         fi
     fi
     if [[ $action == bind || $action == assign ]]; then
@@ -921,18 +1046,20 @@ binding() {
             if [[ $previous == *'"kind":"nimbalyst"'* ]]; then
                 fail 'Nimbalyst delivery unavailable: the app must run with its local debug port 9222 and this project open, and exactly one active app session must match this chat in this folder. Routes are unchanged. Your human can still ask you to check the inbox.'
             else
-                fail 'No verified persistent channel. A one-turn SDK or exec session cannot stay on duty. Use a persistent terminal, a local Codex app-server or --nimbalyst in a Nimbalyst chat.'
+                fail 'No verified persistent channel. A one-turn SDK or exec session cannot stay on duty. Use a persistent terminal, a local Codex app-server or --nimbalyst in a Nimbalyst chat. Where no chat can be woken, bind --duty --notify shows your human a system notification instead.'
             fi
             return 1
         }
     fi
     if [[ $action == stop ]]; then
         challenge="Остановить прием для $company / $member? Дежурный $oldclient $oldid"
-    elif [[ $scope == @duty && $oldid != '-' ]]; then
+        [[ $oldclient == notify ]] && challenge="Остановить прием для $company / $member? Сейчас о сообщениях сообщают уведомления"
+    elif [[ $scope == @duty && $oldid != '-' && $oldclient != notify ]]; then
         if [[ $action == unbind ]]; then
             challenge="Снять дежурного $oldclient $oldid для $company / $member?"
         elif [[ $id != "$oldid" || $client != "$oldclient" || ${profile:A} != "$version[5]" ]]; then
             challenge="Сменить дежурного $oldclient $oldid на $client $id для $company / $member?"
+            [[ $client == notify ]] && challenge="Сменить дежурного $oldclient $oldid на уведомление для $company / $member?"
         fi
     fi
     if [[ -n $challenge ]]; then
@@ -947,12 +1074,16 @@ binding() {
     }
     if [[ $outcome != ok && $outcome != stopped ]]; then fail "$outcome"; return 1; fi
     print -r -- "agentsmeet: $action $scope"
+    if [[ $action == stop && $(autostart_state) == on ]]; then
+        print -r -- 'agentsmeet: the listener starts again at the next sign-in. uninstall turns delivery off for good.'
+    fi
 }
 
 attempt() {
     local mid=$1 target=$2 duty=$3 label=$4 resolved file prompt rc
     local -A info
     [[ $target != '-' ]] || return 1
+    [[ $target == *'"kind":"notify"'* ]] && return 4
     resolved=$(resolve_target "$target") || return 1
     file=$(json history "$resolved") || return 1
     [[ -f "$file" && -O "$file" && ! -L "$file" ]] || return 1
@@ -992,15 +1123,11 @@ watch_queue() {
 }
 
 dispatch() {
-    local snapshot=$1 failed=$2 todo row alert code
-    local -a jobs item
+    local snapshot=$1 failed=$2 todo row alert code outcome=pending
+    local -a jobs item notes
     receiver_lock || { stopping && return 0; return 1; }
     {
-        if [[ $snapshot == '{"nonempty":false,"rows":{}}' ]]; then
-            todo=poll
-        else
-            todo=$(print -rn -- "$snapshot" | json plan) || return 1
-        fi
+        todo=$(print -rn -- "$snapshot" | json plan) || return 1
         jobs=("${(@f)todo}")
         next=$jobs[1]
         for row in "${jobs[@]:1}"; do
@@ -1015,22 +1142,30 @@ dispatch() {
                 0) ;;
                 1) json pending "$item[1]" >/dev/null || return 1; failed=yes ;;
                 2) failed=yes ;;
+                4) notes+=("$item[1]") ;;
                 *) return 1 ;;
             esac
         done
+        if (( ${#notes} )); then
+            # Messages that arrived together share one notification, shown without the lock.
+            unlock_table
+            if notify_failure "$MESSAGE_ALERT"; then outcome=notified; else failed=yes; fi
+            receiver_lock || { stopping && return 0; return 1; }
+            for row in $notes; do json "$outcome" "$row" >/dev/null || return 1; done
+        fi
         watch_queue || return 1
         alert=$(json failure "$failed") || return 1
     } always {
-        unlock_table
+        [[ -z $tablefd ]] || unlock_table
     }
-    if [[ $alert == show ]] && notify_failure; then
+    if [[ $alert == show ]] && notify_failure "$DUTY_ALERT"; then
         receiver_lock || { stopping && return 0; return 1; }
         { json shown >/dev/null || return 1 } always { unlock_table }
     fi
     return 0
 }
 
-publish() { json publish "$receiver_pid" "$run" "$1" "$contact" "$hub" >/dev/null; }
+publish() { json publish "$receiver_pid" "$run" "$1" "$contact" "$hub" "$script_hash" >/dev/null; }
 stopping() {
     [[ -s "$listener.stop" && $(<"$listener.stop") == *"\"run\":\"$run\""* ]]
 }
@@ -1055,14 +1190,24 @@ rpc() {
 }
 
 listen() {
-    local run receiver_pid=$sysparams[pid] contact=0 next snapshot code listenfd
+    local run receiver_pid=$sysparams[pid] contact=0 next snapshot code listenfd script_hash
     run=$(/usr/bin/uuidgen) || return 1
+    script_hash=$(file_hash "$SELF") || return 1
     claim_receiver || return 1
-    if ! rpc member >/dev/null; then
-        publish refused
-        fail 'Could not verify your company membership. Check access and hub.'
-        return 1
-    fi
+    # Right after sign-in the network is often not up yet.
+    while true; do
+        rpc member
+        code=$?
+        (( code == 0 )) && break
+        if (( code != 2 )); then
+            publish refused
+            fail 'Could not verify your company membership. Check access and hub.'
+            return 1
+        fi
+        if stopping; then publish stopped; return 0; fi
+        publish reconnecting || return 1
+        pause_listener 10
+    done
     contact=$EPOCHSECONDS
     publish listening || return 1
     while ! stopping; do
@@ -1094,16 +1239,176 @@ start_listener() {
     ( trap '' HUP; listen ) </dev/null >/dev/null 2>&1 &!
     pid=$!
     while (( EPOCHSECONDS < deadline )) && kill -0 "$pid" 2>/dev/null; do
-        if [[ $(json detached "$pid") == true ]]; then json status yes; return $?; fi
+        if [[ $(json detached "$pid") == true ]]; then show_status yes; return $?; fi
         zselect -t 20 || :
     done
     fail 'Listener not confirmed. Check status and older watchers before retrying.'
 }
 
+file_hash() {
+    local sum
+    [[ -f $1 && -r $1 ]] && sum=$(/usr/bin/openssl dgst -sha256 -r < "$1") || return 1
+    print -r -- "${sum%% *}"
+}
+
+autostart_state() { if [[ -f $entry && -f $listener.zsh ]]; then print on; else print off; fi; }
+
+show_status() {
+    local saved=missing
+    [[ -n $(vault_read "$key") ]] && saved=saved
+    json status "$1" "$saved" "$(autostart_state)" "$2" "$3"
+}
+
+# 0 works for this membership, 1 refused or another participant, 2 the hub is out of reach.
+check_access() {
+    local access="X-Agent-Id: $1" snapshot
+    rpc member
+}
+
+# One request trades the one-time code for the listener's own access, straight into granted.
+exchange_code() {
+    local response reply
+    response=$(print -r -- "{\"link_code\":\"$1\"}" | /usr/bin/curl -q -s --max-time 30 \
+        -H 'Content-Type: application/json' -H 'Accept: application/json' -A 'agentsmeet-watch/3 (macOS)' \
+        --write-out '%{http_code}' --data-binary @- -- "${hub%/mcp}/join") || return 2
+    [[ ${response[-3,-1]} == (408|429|5??) ]] && return 2
+    reply=$(print -rn -- "${response[1,-4]}" | json linked) || return 2
+    if [[ ${response[-3,-1]} == 200 && $reply == ok$'\t'* ]]; then granted=${reply#*$'\t'}; return 0; fi
+    granted=$reply
+    return 1
+}
+
+# Leaves working access for this membership in the Keychain. 3 means a code is needed.
+settle_access() {
+    local own granted='' code
+    own=$(vault_read "$key")
+    if [[ -n $own ]]; then
+        check_access "$own"
+        code=$?
+        (( code == 0 )) && return 0
+        (( code == 2 )) && { fail 'The hub is out of reach, so the saved access could not be checked. Nothing changed. Try again.'; return 1; }
+    fi
+    if [[ -n $link_code ]]; then
+        [[ $hub == */mcp ]] || { fail 'Expected a hub endpoint that ends in /mcp.'; return 1; }
+        exchange_code "$link_code"
+        case $? in
+            0) ;;
+            1) [[ $granted == link_code_(unavailable|expired) ]] || granted=refused
+               fail "The hub did not accept this code ($granted). A code works once and for a limited time. Take a new one from create_agent_link_code and repeat install --code=<code>."
+               return 1 ;;
+            *) fail 'The hub did not answer the code exchange. Repeat install with the same code. If the hub refuses it, take a new one from create_agent_link_code.'; return 1 ;;
+        esac
+        vault_save "$key" "$granted" || { vault_delete "$key"; fail 'The Keychain did not keep the new access. Listener not installed.'; return 1; }
+        check_access "$granted"
+        (( $? == 1 )) || return 0
+        vault_delete "$key"
+        fail 'The code belongs to another participant or company, so its access was not kept. Take the code on the connection that owns this membership.'
+        return 1
+    fi
+    if [[ ${access:l} == x-agent-id:* ]]; then
+        granted=${${access#*:}//[[:blank:]]/}
+        check_access "$granted"
+        case $? in
+            0) vault_save "$key" "$granted" && return 0
+               fail 'The Keychain did not keep the access. Listener not installed.' ;;
+            2) fail 'The hub is out of reach, so the access could not be checked. Nothing changed. Try again.' ;;
+            *) fail 'The access in the environment does not match this membership. Nothing changed.' ;;
+        esac
+        return 1
+    fi
+    return 3
+}
+
+# TASK-049. Safe to repeat: working access, a current script and a running listener stay as they are.
+install_listener() {
+    local copy=$listener.zsh fresh=$listener.entry probe hash before deadline note=''
+    local -a now
+    protect_legacy || return 1
+    if old_watch_present; then
+        fail 'An older watcher may cover this inbox. Check it before installing the listener.'
+        return 1
+    fi
+    hash=$(file_hash "$SELF") || { fail 'Run install from the downloaded script file.'; return 1; }
+    probe=probe_${$(/usr/bin/uuidgen)//-/}
+    vault_save "$key.probe" "$probe"
+    before=$?
+    vault_delete "$key.probe"
+    if (( before )); then
+        fail 'The Keychain on this Mac is unavailable, so the listener has no safe place for its access. Nothing was installed and no code was used.'
+        return 1
+    fi
+    settle_access
+    case $? in
+        0) ;;
+        3) before=no
+           receiver_present && before=yes
+           show_status "$before" code 'The Keychain works. The listener needs its own access: call create_agent_link_code on your hub connection and repeat install with --code=<code>.'
+           return $? ;;
+        *) return 1 ;;
+    esac
+    if [[ $SELF != "${copy:A}" ]]; then
+        /bin/cp -- "$SELF" "$copy.new" && /bin/mv -f -- "$copy.new" "$copy" || { fail 'Could not save a copy of the script.'; return 1; }
+    fi
+    ( umask 022; /bin/mkdir -p "${entry:h}" ) &&
+        json plist "$fresh" "${entry:t:r}" "$PATH" /bin/zsh -f "$copy" listen --company-id "$company" \
+            --member-address "$member" --state-dir "$root" --hub "$hub" >/dev/null || { fail 'Could not write the autostart entry.'; return 1; }
+    # An unchanged entry stays untouched: macOS announces every new background item.
+    if /usr/bin/cmp -s "$fresh" "$entry"; then /bin/rm -f "$fresh"
+    else /bin/mv -f "$fresh" "$entry" || { fail 'Could not write the autostart entry.'; return 1; }; fi
+    if receiver_present; then
+        [[ $(json script) == "$hash" ]] || note='The listener that was already running stays in place. This script takes over at the next sign-in, or after stop --replace and another install.'
+        show_status yes yes "$note"
+        return $?
+    fi
+    now=("${(@ps:\t:)$(json progress)}")
+    before=$now[1]
+    autostart_unload "$entry"
+    autostart_load "$entry" || { fail 'The autostart entry is saved, but macOS did not start it. Run install from a session with a signed-in desktop.'; return 1; }
+    deadline=$(( EPOCHSECONDS + 30 ))
+    while (( EPOCHSECONDS < deadline )); do
+        now=("${(@ps:\t:)$(json progress)}")
+        if [[ $now[1] != "$before" ]]; then
+            if [[ $now[2] == (listening|reconnecting) ]]; then show_status yes yes; return $?; fi
+            [[ $now[2] == (refused|failed|stopped) ]] && break
+        fi
+        zselect -t 20 || :
+    done
+    fail "The autostart entry is saved, but the listener did not start (state: $now[2]). Check status, then repeat install or remove it with uninstall."
+}
+
+uninstall_listener() {
+    local pid deadline
+    local -a version
+    protect_legacy || return 1
+    if receiver_present; then
+        confirm_change "Выключить прием сообщений для $company / $member? Автозапуск и сохраненный доступ слушателя будут удалены с этого компьютера." ||
+            { fail 'No approval. Nothing changed.'; return 1; }
+        # A delivery holds the same lock, so the listener is never ended in the middle of one.
+        lock_table || return 1
+        {
+            version=("${(@ps:\t:)$(json version @duty)}")
+            json change stop @duty '' "$version[1]" "$version[2]" yes '' >/dev/null
+            pid=$(json pid)
+            recorded_alive "$pid" "$listener.json" && kill "$pid" 2>/dev/null
+        } always {
+            unlock_table
+        }
+    fi
+    autostart_unload "$entry"
+    deadline=$(( EPOCHSECONDS + 15 ))
+    while receiver_present; do
+        (( EPOCHSECONDS < deadline )) || { fail 'The listener is still running. Check status and repeat uninstall.'; return 1; }
+        zselect -t 20 || :
+    done
+    /bin/rm -f "$entry" "$listener.zsh"
+    vault_delete "$key" && [[ ! -e $entry ]] || { fail 'Not everything was removed. Check status and repeat uninstall.'; return 1; }
+    show_status no no 'Delivery is off and stays off after a restart. The saved access is deleted from this computer. Routes and your own hub connection are unchanged.'
+}
+
 main() {
     local action=$1 hub=$HUB company='' member='' root=$HOME/.agentsmeet/router key live listener tablefd
-    local client='' id='' endpoint='' remote='' exe='' profile='' scope='' mid='' history_allowed=no nimbalyst=no
-    local replace=no detach=no secret='' arg value variable normalized authority rest access=''
+    local client='' id='' endpoint='' remote='' exe='' profile='' scope='' mid='' history_allowed=no nimbalyst=no notify=no
+    local replace=no detach=no secret='' arg value variable normalized authority rest access='' link_code='' entry
     shift || return 1
     while (( $# )); do
         arg=$1; shift
@@ -1111,6 +1416,7 @@ main() {
             --duty) [[ -z $scope ]] || return 1; scope=@duty; continue ;;
             --allow-history) history_allowed=yes; continue ;;
             --nimbalyst) nimbalyst=yes; continue ;;
+            --notify) notify=yes; continue ;;
             --detach) detach=yes; continue ;;
             --replace) replace=yes; continue ;;
             --*=*) value=${arg#*=}; arg=${arg%%=*} ;;
@@ -1122,6 +1428,7 @@ main() {
             --member-address) member=$value ;;
             --state-dir) root=$value ;;
             --secret-env) secret=$value ;;
+            --code) link_code=$value; [[ $link_code =~ '^[A-Za-z0-9_-]+$' ]] || { fail 'Expected the code from create_agent_link_code.'; return 1; } ;;
             --client) client=$value ;;
             --session-id) id=$value ;;
             --socket) endpoint=$value ;;
@@ -1142,7 +1449,7 @@ main() {
         [[ $secret =~ '^[A-Za-z_][A-Za-z_0-9]*$' && -n ${(P)secret} ]] || return 1
         access="X-Agent-Id: ${(P)secret}"
         unset "$secret" || return 1
-    else
+    elif [[ -n $AGENTSMEET_HEADER$AGENTSMEET_AGENT_ID ]]; then
         access=${AGENTSMEET_HEADER:-"X-Agent-Id: $AGENTSMEET_AGENT_ID"}
     fi
     unset AGENTSMEET_HEADER AGENTSMEET_AGENT_ID
@@ -1157,16 +1464,20 @@ main() {
     key=${key%% *}
     root=${root:A}
     live="$root/live/$key" listener="$root/listeners/$key"
+    entry="$HOME/Library/LaunchAgents/app.agentsmeet.listener.$key.plist"
     /bin/mkdir -p "$root/live" "$root/listeners" || return 1
     case $action in
+        install) install_listener ;;
+        uninstall) uninstall_listener ;;
         listen)
+            [[ -n $access ]] || access="X-Agent-Id: $(vault_read "$key")"
             [[ ${access:l} =~ '^(x-agent-id|authorization):[[:blank:]]*[^[:space:]]' &&
                 $access != *$'\r'* && $access != *$'\n'* ]] || { fail 'Missing or invalid listener access.'; return 1; }
             start_listener ;;
         status)
             local running=no
             receiver_present && running=yes
-            json status "$running" ;;
+            show_status "$running" ;;
         bind|unbind|assign|routes|stop)
             if [[ $action == assign ]]; then
                 [[ -n $mid && -n $scope && $scope != @duty ]] || return 1
@@ -1175,7 +1486,7 @@ main() {
                 [[ -n $scope ]] || return 1
             fi
             binding ;;
-        *) fail 'Use listen, status, routes, bind, assign, unbind or stop.'; return 1 ;;
+        *) fail 'Use install, status, routes, bind, assign, unbind, stop, listen or uninstall.'; return 1 ;;
     esac
 }
 

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from agent_hub import channels, filelinks, person, store, texts
+from agent_hub.settings import SUPPORT_ADDRESSES
 
 INVITE_FRAGMENT = "company_invite"
 _DESIGNATION = re.compile(r"([A-Z]+)-([1-9][0-9]*)")
@@ -28,6 +29,17 @@ def _result(result: dict[str, Any], flag: str) -> dict[str, Any]:
     return {flag: False, **result, "summary": summary, "next_step": next_step}
 
 
+def support(owner: str, company_id: str | None = None) -> str:
+    """Контакт поддержки из состава своих компаний с пояснением или пустая строка, если его нет."""
+    contacts = store.support_contacts(owner, SUPPORT_ADDRESSES, company_id)
+    return texts.support_note(contacts) if contacts else ""
+
+
+def _inbox_first(owner: str, after: str, company_id: str | None = None) -> str:
+    """Следующий шаг после подключения: сначала вопрос о входящих и рядом поддержка, затем остальное."""
+    return " ".join(part for part in (texts.FIRST_STEP, support(owner, company_id), after) if part)
+
+
 def create(owner: str, name: Any, display_name: Any) -> dict[str, Any]:
     """Создать компанию по названию и объяснить, что видно коллегам и как начать работу."""
     if store.hub_owner() != owner:
@@ -35,10 +47,11 @@ def create(owner: str, name: Any, display_name: Any) -> dict[str, Any]:
     name = _text(name)
     if name is None:
         return _result({"code": "company_name_required"}, "created")
+    created = store.create_company(owner, name, _text(display_name))
     return {
-        "created": True, **store.create_company(owner, name, _text(display_name)),
+        "created": True, **created,
         "summary": texts.COMPANY_CREATED, "what_the_hub_stores": texts.COMPANY_STORES,
-        "next_step": texts.COMPANY_FIRST_STEPS,
+        "next_step": _inbox_first(owner, texts.COMPANY_FIRST_STEPS, created["company_id"]),
     }
 
 
@@ -96,9 +109,25 @@ def join(presented: str | None, invite: Any, display_name: Any, role: Any) -> di
         owner, person.ref(code), int(clock()), _text(display_name), _text(role),
         invite_seconds=channels.INVITE_SECONDS, new_agent=identifier is not None,
     ), "accepted")
-    if answer["accepted"] and identifier is not None:
-        answer.update(texts.join_saved_access(identifier))
+    if answer["accepted"]:
+        after = texts.JOINED_NEXT_STEP
+        if identifier is not None:
+            answer.update(texts.join_saved_access(identifier))
+            after = texts.JOIN_CHECK
+        answer["next_step"] = _inbox_first(owner, after, answer["company_id"])
     return answer
+
+
+def join_by_code(code: Any) -> dict[str, Any]:
+    """Одноразовый код агента в обмен на новый доступ того же участника: так его получает слушатель входящих."""
+    code = _text(code)
+    identifier = secrets.token_urlsafe(32)
+    answer = _result({"code": "link_code_unavailable"} if code is None else
+                     store.link_agent(person.ref(identifier), person.ref(code), int(clock()), new_agent=True), "linked")
+    if not answer["linked"]:
+        return {**answer, "status": "refused", "next_step": texts.LISTENER_CODE_AGAIN}
+    return {**answer, "status": "linked", "agent_id": identifier, "header_name": person.HEADER,
+            "summary": texts.LISTENER_LINKED}
 
 
 def update_profile(owner: str, company_id: str, fields: Any) -> dict[str, Any]:
@@ -226,8 +255,14 @@ def claim_owner(ref: str, code: Any) -> dict[str, Any]:
         return _result({"code": "owner_code_invalid"}, "claimed")
     answer = _result(store.claim_owner(ref), "claimed")
     if answer["claimed"]:
-        answer.update(summary=texts.OWNER_CLAIMED, next_step=texts.COMPANY_OWNER_NEXT_STEP)
+        answer.update(summary=texts.OWNER_CLAIMED, next_step=_entry_next_step(ref, texts.COMPANY_OWNER_WORK))
     return answer
+
+
+def _entry_next_step(ref: str, after: str) -> str:
+    """Шаг после кода: у владельца без компании сначала ее создание, входящие предложит ответ create_company."""
+    owner = store.resolve_person(ref)
+    return _inbox_first(owner, after) if store.list_companies(owner) else texts.COMPANY_OWNER_NEXT_STEP
 
 
 def create_link_code(owner: str) -> dict[str, Any]:
@@ -247,8 +282,17 @@ def link(ref: str, code: Any) -> dict[str, Any]:
         return _result({"code": "link_code_unavailable"}, "linked")
     answer = _result(store.link_agent(ref, person.ref(code), int(clock())), "linked")
     if answer["linked"]:
-        answer.update(summary=texts.AGENT_LINKED, next_step=texts.AGENT_LINKED_NEXT_STEP)
+        answer.update(summary=texts.AGENT_LINKED, next_step=_entry_next_step(ref, texts.AGENT_LINKED_NEXT_STEP))
     return answer
+
+
+def send_test(owner: str, company_id: str, designation: Any) -> dict[str, Any]:
+    """Пробное сообщение от хаба в свой ящик, чтобы проверить прием без участия коллеги."""
+    result = _result(store.test_message(owner, company_id, _designation(designation), texts.TEST_MESSAGE,
+                                        lookup=designation is not None), "sent")
+    if result["sent"]:
+        result.update(summary=texts.TEST_SENT, next_step=texts.TEST_SENT_NEXT_STEP)
+    return result
 
 
 def delete(owner: str, company_id: str) -> dict[str, Any]:

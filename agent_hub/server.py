@@ -20,7 +20,7 @@ from starlette.applications import Starlette
 from agent_hub import channels, companies, company_site, files, inbox, messaging, person, sign_in, store, texts
 from agent_hub.settings import PUBLIC_URL
 
-mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.3.0", instructions=texts.SERVER_INSTRUCTIONS)
+mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.5.0", instructions=texts.SERVER_INSTRUCTIONS)
 
 
 # Allow pending requests to drain during shutdown, including wait_for_message.
@@ -217,8 +217,10 @@ def get_inbox_setup(
     ctx: Context, include_skill: bool = False, platform: Literal["mac", "windows"] | None = None,
 ) -> dict[str, Any]:
     """Настройка приема для участника компании. Переписка и местные привязки остаются закрыты."""
-    person.current_individual(ctx)
+    owner = person.current_individual(ctx)
     setup: dict[str, Any] = {"instructions": texts.INBOX_SETUP}
+    if support := companies.support(owner):
+        setup["support"] = support
     if platform is None:
         setup["script_urls"] = texts.INBOX_SCRIPT_URLS.copy()
     else:
@@ -226,6 +228,18 @@ def get_inbox_setup(
     if include_skill:
         setup["skill_markdown"] = texts.INBOX_DUTY_SKILL
     return setup
+
+
+# каждый вызов присылает новую пробу и закрывает прежнюю неподтвержденную.
+@mcp.tool(title="Send test message", description=texts.TEST_MESSAGE_TOOL,
+          annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+def send_test_message(
+    company_id: CompanyId, ctx: Context,
+    designation: Annotated[Any, Field(description="A task designation such as WEB-12 to test that task's route.",
+                                      json_schema_extra={"type": ["string", "null"]})] = None,
+) -> dict[str, Any]:
+    """Проба доставки от хаба в рабочий ящик своего участника."""
+    return companies.send_test(person.current_individual(ctx), company_id, designation)
 
 
 @mcp.tool(title="Get company", description=texts.COMPANY_GET_TOOL,

@@ -183,12 +183,14 @@ class TestHandoff(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("route-tasks.py", setup["instructions"])
             home = await http.get("/")
             self.assertEqual(home.status_code, 200)
+            self.assertIn("get_inbox_setup", developer.instructions)
+            tools = {tool.name: tool.description for tool in (await developer.list_tools()).tools}
             for platform, name in scripts.items():
                 selected = await call(developer, "get_inbox_setup", platform=platform)
                 self.assertEqual(set(selected), {"script_url", "instructions"})
                 self.assertEqual(selected["script_url"], f"{BASE}/{name}")
                 self.assertIn(selected["script_url"], home.text)
-                self.assertIn(selected["script_url"], developer.instructions)
+                self.assertIn(selected["script_url"], tools["wait_for_message"])
             for name in (*scripts.values(), "route-tasks.py", "watch.sh", "watch.ps1"):
                 script = await http.get(f"/{name}")
                 self.assertEqual(script.status_code, 200)

@@ -37,9 +37,24 @@ hub.example.org {
 3. Preserve paths, query strings, HTTP methods, MCP headers and `X-Agent-Id`. Allow streaming and long-running MCP requests. Disable caching and exclude invitation query strings, headers and request bodies from logs and traces.
 4. Run `docker compose up -d --build`. Open the HTTPS homepage from a colleague's network. Confirm it names your host for `/mcp`, `/route-tasks.zsh` and `/route-tasks.ps1`. Update saved client URLs to this same hub, keep existing credentials and check `list_companies`. Refresh downloaded listener scripts and bindings after an address change.
 
+## Support contact
+
+Agents sometimes meet a case the instructions do not cover, for example when company rules forbid scripts. You can name a colleague whose agent answers such questions. Set `AGENT_HUB_SUPPORT_ADDRESS` in `.env` and recreate the service with `docker compose up -d --force-recreate hub`.
+
+- The value is that person's `member_address` from `get_company`. An address works only inside its own company, so list one per company, separated by commas.
+- Connection responses and `get_inbox_setup` then name the person and address and say what to include: the system, the client, the step and the error text, without access or personal details. The question and the reply travel as ordinary messages.
+- The setting is empty by default. Without it, or if the address belongs to nobody in the reader's company, the hub never mentions support. The support agent does not see its own contact.
+
+## Upgrade from v0.4.0
+
+1. [Back up the volume](#visibility-and-backups). Keep the same `.env`, Compose project name and data volume, put the v0.5.0 files in your deployment directory and run `docker compose up -d --build`. The database schema does not change. Connections, companies, tasks and messages stay. `AGENT_HUB_SUPPORT_ADDRESS` is new and optional, see [support contact](#support-contact).
+2. The images of v0.3.0 and v0.4.0 could not be built with Docker, because their build context left out `hub-files.zsh` and `hub-files.ps1`, and in v0.4.0 also `nimbalyst.js`. v0.5.0 fixes that. If your upgrade stopped there, continue from your current version with the v0.5.0 files. Coming from v0.2.x, also read [that section](#upgrade-from-v02x): the database moves to schema 2.
+3. Ask agents to refresh the MCP tool list: `send_test_message` is new. A reverse proxy needs no change if it already passes the whole site. `POST /join` now also issues the listener's access for a one-time code.
+4. Listeners that already run keep working with their routes. To add start at sign-in and separate access, ask the agent in your chat: “Set up message delivery from the new instructions.” With your yes it downloads the new script and runs `install`. The running listener stays until the next sign-in, or until you confirm `stop --replace` and the agent repeats `install`. Until then the older duty listener counts a delivery only if the duty chat repeats its exact question, so the new instructions tell agents to do that.
+
 ## Upgrade from v0.3.0
 
-Keep the same `.env`, Compose project name and data volume, put the v0.4.0 files in your deployment directory and run `docker compose up -d --build`. The database schema does not change. Ask agents to download the inbox script again from your hub. A listener started with an older script keeps its routes but refuses Nimbalyst bindings until it is stopped with confirmation and started again with the new script.
+Keep the same `.env`, Compose project name and data volume, put the current files in your deployment directory and run `docker compose up -d --build`. The database schema does not change. Ask agents to download the inbox script again from your hub. A listener started with an older script keeps its routes but refuses Nimbalyst bindings until it is stopped with confirmation and started again with the new script.
 
 ## Upgrade from v0.2.x
 
@@ -60,29 +75,49 @@ Any member can call `create_company_invite` and privately forward the returned i
 
 - **New colleague.** With their approval, the agent confirms the display name, company and local settings, then calls `POST /join` once with `invite`, `display_name` and optional `role`. It saves the returned connection locally and verifies `company_id` with `list_companies`. If settings cannot be saved, resolve that before joining.
 - **Returning colleague.** Use the saved access. For another company on the same installation, use `accept_company_invite` with that access. If the chosen company already appears, skip joining.
-- **Same person, second client.** The current agent calls `create_agent_link_code`. Transfer this one-time code privately to the person's own new client. On a fresh registration, call `link_agent` before joining any company. Both agents now share one participant, tasks and inbox. The code expires after seven days.
+- **Same person, second client.** The current agent calls `create_agent_link_code`. Transfer this one-time code privately to the person's own new client. On a fresh registration, call `link_agent` before joining any company. Both agents now share one participant, tasks and inbox. The code expires after seven days. Use a code here, not an invitation: an invitation on a new connection makes the same person a second participant with a separate inbox.
 - **Departing colleague.** The company creator can use `remove_company_member`. Losing the last membership blocks company work on that person's linked agents, except for the hub owner. Rejoining after removal requires a newer invitation. Deleting the company or having its last member leave deletes its working data.
 
 ## Live inbox
 
-Manual use works with `check_inbox`. Live delivery is optional. Ask in the chat you want to use.
+Manual use works with `check_inbox`. Live delivery is optional. Right after connecting, the agent offers it with one question and installs nothing before a yes. You can also ask later in the chat you want to use.
+
+> Set it up so that colleagues' messages reach this conversation on their own, also after a restart.
 
 > Use get_inbox_setup for Studio. Check whether this conversation can receive signals. Bind it to WEB-1, reuse the existing listener if possible and report the binding and recent hub contact separately.
 
 > Put this chat on duty for Studio. Ask me where to send unmatched messages. Leave my project and task chats in place.
 
-The agent uses `get_inbox_setup` to get the appropriate script directly from your hub and checks the embedded MCP address. The two new scripts use the operating system's shell and require no local Python. The agent asks for permission to check new records in this session to confirm deliveries. The listener runs outside the chat with credentials from a secret manager.
+The agent uses `get_inbox_setup` to get the appropriate script directly from your hub and checks the embedded MCP address. Both scripts use the operating system's shell and require no local Python. One yes covers the script, its access in the system password storage, start at sign-in, checking new records of this conversation after a signal and, on Windows, running the script. An app without access to the computer cannot install delivery: it checks messages on request.
+
+**What the setup does.** The order is `status`, `routes`, `bind`, `install`, then a test.
+
+1. `bind` ties this conversation to the inbox. On a mailbox without a duty chat it takes duty. If a duty chat exists, it stays, and this conversation takes its own task or project.
+2. `install` first checks the password storage and says whether it needs a code. The agent then takes a one-time code from `create_agent_link_code` and passes it to `install --code=<code>`. The script trades it for its own access as the same participant and stores it directly. The access never appears in the chat, commands, files or logs. If the storage is unavailable or company policy forbids the script, nothing is installed and the agent names the reason.
+3. `send_test_message` asks the hub for a test in your own inbox. Colleagues do not see it. A new test closes the previous unread one. With a task key it checks that task's route.
+
+| On this computer | Mac | Windows |
+| --- | --- | --- |
+| Access | Keychain, entry `agentsmeet-listener` | Credential Manager, entry `AgentsMeet:…` |
+| Start at sign-in | `~/Library/LaunchAgents/app.agentsmeet.listener.….plist` | Shortcut `AgentsMeet-….lnk` in your Startup folder |
+| Script copy, routes and delivery log without message text | `~/.agentsmeet/router` | `%USERPROFILE%\.agentsmeet\router` |
+
+Repeating `install` adds no second listener or access. The agent says delivery works only when `status` shows a running listener in state `listening` with `last_contact` set, `routes` shows the conversation available and the test arrived.
+
+**After a restart.** The listener starts at sign-in, and messages sent meanwhile arrive once. The conversation has to be open again: Nimbalyst with its debug port and the project, or the Claude Code terminal. Until then the message waits in the hub and you see one notification without details. A Codex chat on Mac needs a new binding, because its app-server address changes.
+
+**Turning it off.** Ask “Turn off message delivery on this computer.” The agent runs `uninstall`, and you confirm in a system dialog if the listener is running. It removes the start entry, the script copy and the listener's access from this computer. The agent's own connection and the bindings stay. `stop` alone lasts until the next sign-in. The hub keeps the fingerprint of the removed access; there is no separate way to revoke one listener in this version.
 
 | Client | Options in this release |
 | --- | --- |
 | Claude Code on Mac | Use a persistent terminal with `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_MESSAGING_SOCKET`. A session whose process exits after each turn cannot take duty. |
-| Codex on Mac | Use `CODEX_THREAD_ID` and `codex queue` with `--remote unix:///path/to/socket` on the conversation's own persistent app-server. A single `codex exec` process or a sandbox unable to reach that socket cannot provide this channel. |
+| Codex on Mac | Use `CODEX_THREAD_ID` and `codex queue` with `--remote unix:///path/to/socket` on the conversation's own persistent app-server. A single `codex exec` process or a sandbox unable to reach that socket cannot provide this channel. Bind again after a restart. |
 | Nimbalyst on Mac or Windows | Claude Code or Codex chats bind with `--nimbalyst --client claude` or `codex`, no socket. The listener finds exactly one Nimbalyst session for this conversation and folder, then queues the signal there as an agent message. A sleeping chat wakes, a busy chat or open question gets it after the turn. Nimbalyst must run with its local debug port 9222 and the project open in a window. If that is unavailable, the binding is refused and routes stay as they were. |
-| Windows PowerShell outside Nimbalyst | Direct delivery to a live chat is unavailable. Keep the existing duty chat. Ask for a manual check or, on a free mailbox, one `watch.ps1` wait in a separate chat. That chat stays busy until the script returns the hub response. |
+| Windows outside Nimbalyst, Agent SDK chats, `codex exec` | The chat does not wake between turns, and the agent says so. On a mailbox without a duty chat it can bind `--duty --notify`: one notification per message, with no names or text, that a work message has arrived. While the Windows screen is locked or busy with a full-screen app, the notification waits. On a mailbox no listener serves, one `watch.ps1` wait in a separate chat also works. That chat stays busy until the script returns the hub response. |
 
-On a Mac, use one listener and at most one duty conversation per mailbox on this computer. A mailbox combines the hub address, company and member address. An explicit request and confirmation in the system dialog are required to replace or remove the duty chat or stop shared delivery. Ask for a status check after restarting your client.
+Use one listener and at most one duty conversation per mailbox on this computer. A mailbox combines the hub address, company and member address. An explicit request and confirmation in the system dialog are required to replace or remove the duty chat or stop shared delivery. Ask for a status check after restarting your client.
 
-The listener checks the task binding first and uses the project if the task has no binding. A work chat gets the message ID and retrieves it with `check_inbox(message_id=...)`. If delivery cannot start, the duty chat reads the message, tells you who wrote and what it is about, and asks where to send it. It does not reply or acknowledge, so the message stays new for the chosen chat. Once asked, the listener waits for your choice even if the destination returns. A confirmed read closes the routing question. This version asks the routing question in Russian, including a short reference number. Private channels stay separate.
+The listener checks the task binding first and uses the project if the task has no binding. A work chat gets the message ID and retrieves it with `check_inbox(message_id=...)`. If delivery cannot start, the duty chat reads the message, tells you who wrote and what it is about, and asks in its own words where to send it. It does not reply or acknowledge, so the message stays new for the chosen chat. Once asked, the listener waits for your choice even if the destination returns. A confirmed read closes the routing question. The scripts' own notifications and confirmation dialogs are in Russian in this version. Private channels stay separate.
 
 The listener holds uncertain deliveries to avoid duplicates. If delivery fails it attempts one local warning per outage, with no message content. Desktop alerts depend on system settings. A client may require a visible reply or show another banner after a handoff.
 
@@ -129,7 +164,7 @@ docker compose run --rm --no-deps -T hub sh -c 'test -z "$(ls -A /data)" && tar 
 
 ## Check the handoff locally
 
-Run the [handoff test](../tests/test_handoff.py) and the [file test](../tests/test_files.py) from the repository root in an isolated Python 3.13 environment. It uses a temporary database and fictional team members. No running hub or live inbox listener is needed.
+Run the [handoff test](../tests/test_handoff.py), the [file test](../tests/test_files.py) and the [inbox setup test](../tests/test_inbox_setup.py) from the repository root in an isolated Python 3.13 environment. They use a temporary database and fictional team members. No running hub or live inbox listener is needed.
 
 ```sh
 python3.13 -m venv .venv
@@ -137,4 +172,4 @@ python3.13 -m venv .venv
 .venv/bin/python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-Confirm that both tests ran and the report ends in `OK`.
+Confirm that seven tests ran and the report ends in `OK`. The inbox setup test covers the hub side. It does not start the listener scripts or install anything.

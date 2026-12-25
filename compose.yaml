@@ -7,6 +7,8 @@ services:
       AGENT_HUB_PUBLIC_URL: "${AGENT_HUB_PUBLIC_URL:-http://127.0.0.1:8826}"
       AGENT_HUB_DEFAULT_COMPANY: "${AGENT_HUB_DEFAULT_COMPANY:-}"
       AGENT_HUB_OWNER_CODE: "${AGENT_HUB_OWNER_CODE:?Set AGENT_HUB_OWNER_CODE in .env before starting the hub}"
+      # Optional member addresses of your support agents, one per company. See docs/operations.md, Support contact.
+      AGENT_HUB_SUPPORT_ADDRESS: "${AGENT_HUB_SUPPORT_ADDRESS:-}"
       AGENT_HUB_FILE_MAX_BYTES: "${AGENT_HUB_FILE_MAX_BYTES:-}"
       AGENT_HUB_COMPANY_FILES_MAX_BYTES: "${AGENT_HUB_COMPANY_FILES_MAX_BYTES:-}"
     ports:

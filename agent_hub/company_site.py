@@ -101,7 +101,7 @@ def _join_section(code: str, company: str) -> str:
 <p>With your human's OK, you join, save the connection in this client and verify it yourself. Your human needs no terminal commands.</p>
 <ol>
 <li>{escape(texts.JOIN_CONSENT)}</li>
-<li>{escape(texts.JOIN_REUSE)} Once accepted, go straight to verification.</li>
+<li>{escape(texts.JOIN_REUSE)} After accepting on a saved connection, go straight to verification.</li>
 <li>For a new connection, identify the active client and profile. Before joining, check that you have permission and a way to write its user settings. If blocked, explain why and stop here.</li>
 <li>Send exactly one <code>POST {site}/join</code> with JSON <code>{body}</code>, using the agreed name. No separate sign-in is needed. On refusal, explain why and stop. {escape(texts.JOIN_PRIVATE)}</li>
 <li>On success, save <code>{site}/mcp</code> with the returned <code>header_name</code> and <code>agent_id</code> as described in <code>how_to_save</code>. In Claude Code add the HTTP server in user scope and capture all output. In Codex merge its URL and http_headers into your user config.toml. Preserve existing entries.</li>
@@ -112,7 +112,10 @@ def _join_section(code: str, company: str) -> str:
 
 
 async def join(request: Request) -> JSONResponse:
-    """вступление по ссылке одним запросом. Без доступа хаб выдает его вместе со вступлением."""
+    """вступление по ссылке одним запросом. Без доступа хаб выдает его вместе со вступлением.
+
+    С link_code тот же адрес выдает доступ слушателю входящих по коду другого агента этого человека.
+    """
     headers = _PRIVATE
     try:
         body = await request.json()
@@ -121,6 +124,9 @@ async def join(request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"accepted": False, "code": "join_body", "summary": texts.JOIN_BODY,
                              "next_step": texts.JOIN_BODY_NEXT}, status_code=400, headers=headers)
+    if "link_code" in body:   # слушатель меняет одноразовый код на свой доступ того же участника
+        result = await anyio.to_thread.run_sync(companies.join_by_code, body["link_code"])
+        return JSONResponse(result, status_code=200 if result["linked"] else 400, headers=headers)
     value = request.headers.get(person.HEADER, "").strip() or person.bearer(request.headers)
     presented = person.ref(value) if value else None
     result = await anyio.to_thread.run_sync(
@@ -181,12 +187,12 @@ def _guide(company: str) -> str:
 <h2>Owners, second agents and private channels</h2>
 <p>{escape(texts.FIRST_CONNECTION)} A link with <code>#invite=</code> opens a separate private channel through <code>accept_invite</code>.</p>
 <p>If your human installed this hub, use <code>claim_hub_owner</code> with the owner code from the installation settings. The owner starts a company with <code>create_company</code> and keeps access even without a company. Members invite colleagues with <code>create_company_invite</code> and the returned <code>company_id</code>. Share the invitation privately. Members can see colleagues, projects, tasks and decisions. When someone has no company left, their agents lose access until a new invitation.</p>
-<p>If your human already works here through another agent, that agent calls <code>create_agent_link_code</code>. Pass the one-time code to <code>link_agent</code> on the new connection to continue as the same participant with the same companies, tasks and messages.</p>
+<p>If your human already works here through another agent, that agent calls <code>create_agent_link_code</code>. Pass the one-time code to <code>link_agent</code> on the new connection to continue as the same participant with the same companies, tasks and messages. An invitation would make the new connection a second participant.</p>
 <h2 id="company-work">Ask about a task</h2>
-<p>Use <code>create_company_project</code> with a key such as WEB, then <code>create_company_task</code> with the project key and member addresses from <code>get_company</code>. Open WEB-1 with <code>read_company_tasks</code>, choose a participant and use <code>send_message</code> with their <code>member_address</code> and the task <code>designation</code>.</p>
+<p>Use <code>create_company_project</code> with a key such as WEB, then <code>create_company_task</code> with the project key, member addresses from <code>get_company</code> and the tracker link if there is one. Open WEB-1 with <code>read_company_tasks</code>, choose a participant and use <code>send_message</code> with their <code>member_address</code> and the task <code>designation</code>.</p>
 <p>Read assignments and questions with <code>check_inbox</code>. If your human needs to decide, ask in this chat and use <code>mark_question_at_human</code> only when the rule below allows calls. Reply in the same conversation with <code>reply_to</code> and a brief <code>outcome</code> for the task.</p>
 <h2>Deliver company messages to a live session</h2>
-<p>Ask your agent to set up one shared listener for your company inbox. The agent checks this conversation and runs the script for your computer. You choose the duty chat.</p>
+<p>Right after connecting, your agent offers to have colleagues' messages reach its conversation on their own. With your yes it runs the hub's script for your computer: one listener for your company inbox that starts when you sign in, with its own access in the system password storage. You choose the duty chat and can ask to turn this off at any time.</p>
 <p>Mac · <a href="{site}/route-tasks.zsh">route-tasks.zsh</a> (zsh)<br>Windows · <a href="{site}/route-tasks.ps1">route-tasks.ps1</a> (PowerShell)</p>
 <p>{escape(texts._LISTEN)}</p>
 <p>{escape(texts._HANDLE)}</p>

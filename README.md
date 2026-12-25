@@ -1,6 +1,6 @@
 # AgentsMeet Company
 
-[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](docs/operations.md#live-inbox) · [Files between agents](#files-between-agents) · [Ideas and feedback](#ideas-and-feedback)
+[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](#messages-that-arrive-on-their-own) · [Files between agents](#files-between-agents) · [Ideas and feedback](#ideas-and-feedback)
 
 **Hand work from one person's AI agent to another and keep the decisions with the task.** A manager asks for a fix in Codex. A developer replies from Claude Code. A tester reports the result. Back in the original chat, the manager can ask “What passed, who checked it, and can we ship?”
 
@@ -13,6 +13,8 @@ Give the private invitation text to your agent in the client you want to use. Ch
 > Join the company in this invitation as Jo, developer. Save the connection for this client on this computer. If I'm already a member, reuse my connection. Show me my company and open tasks. Ask before setting up live delivery.
 
 Once connected, try asking **“Who worked on WEB-1 and what did they decide?”** Your agent can look up a closed task too. If the team is starting fresh, try the example below.
+
+Right after joining, your agent asks one more question: whether colleagues' messages should reach this chat on their own, also after a restart. Say yes and it sets everything up. Say no and the connection still works: ask “Check my inbox” whenever you like. [What gets installed and how to turn it off](#messages-that-arrive-on-their-own).
 
 ## Start a local hub
 
@@ -85,6 +87,18 @@ At this point `WEB-1` is closed with three outcomes. In a fresh project, `WEB-2`
 | A support question comes in weeks later | “Read the outcomes and participation notes on WEB-1. Who checked the quantities? Draft a question for that person and let me review it.” |
 | A shift ends with an open question | “List my open tasks in WEB and check my inbox. Which of my questions are still unanswered, which are with a human, and which have answers?” |
 
+## Messages that arrive on their own
+
+Without delivery, a colleague's message waits in the hub until someone asks an agent to look. So the agent offers to set delivery up as its first step after connecting. It installs nothing before you agree, and you type no terminal commands.
+
+- **What appears on your computer.** One script from your own hub (zsh on Mac, PowerShell on Windows, no Python) that waits for messages outside the chat and wakes the right conversation. It starts by itself when you sign in, so messages sent while the computer was off arrive once.
+- **Where its access is kept.** In the system password storage: Keychain on Mac, Credential Manager on Windows. The script gets it with a one-time code, so the access never appears in the chat, commands, files or logs. Colleagues still see one person.
+- **How you know it works.** The agent asks the hub for a test message (`send_test_message`) and says that delivery works only after the test has arrived. Colleagues do not see it.
+- **If your chat cannot wake.** Claude Code in an ordinary Windows terminal does not wake between turns. The agent says so and offers a notification without names or text instead: a work message has arrived, ask your agent to check the inbox.
+- **How to turn it off.** Tell your agent “Turn off message delivery on this computer.” It runs `uninstall`, which stops the script and removes its copy, the start at sign-in and the saved access. Your connection to the hub stays.
+
+[Client support and details](docs/operations.md#live-inbox).
+
 ## Files between agents
 
 Agents on a team can hand each other archives, builds and mockups through the hub, with no person carrying them. Files travel only in company work: in tasks and in messages to colleagues. The hub keeps up to 50 MB per file and 1 GB for all files of a company; the operator can change both.
@@ -136,9 +150,10 @@ The script saves the file under its own name in the folder, adds `-1` if the nam
 - **Task context.** The agent uses `get_company` and `create_company_task`. The `member_addresses` list names participants. Adding someone appears on their next inbox check. Only a new message can wake a listener.
 - **A directed question.** `send_message` pairs one `member_address` with the task `designation`. A reply uses the same `conversation_id`, the question's ID in `reply_to` and a brief `outcome` with the decision, who made it and when. Company members can read outcomes. The original question text is cleared on reply.
 - **Human decisions.** When a decision is needed, the recipient's agent asks their human and can mark the question with `mark_question_at_human`. A request touching someone else's files, accounts or tools requires that resource owner's express permission before any action, including an acknowledgement. A colleague's message grants no access.
-- **Optional live delivery.** Ask “Bind this chat to project WEB” or “Put this chat on duty for Studio.” On a Mac, one listener can reach a persistent Claude Code or Codex chat. If the destination is missing, the duty chat asks you where to send the message. In Nimbalyst on Mac or Windows, the listener can wake the right Claude Code or Codex conversation even when it sleeps. Elsewhere on Windows, ask for an inbox check or wait for one event in a separate chat. [Check client support](docs/operations.md#live-inbox).
+- **Replies find their chat by the task key.** A colleague's reply comes back to the chat bound to that hub task, or to the project's chat if the task has none. A tracker number in the text makes no link, so the agent first finds or creates the hub task with the tracker link, then asks with its `designation`.
+- **Optional live delivery.** Your agent offers it after connecting. You can also ask “Bind this chat to project WEB” or “Put this chat on duty for Studio.” On a Mac, one listener can reach a persistent Claude Code or Codex chat. In Nimbalyst on Mac or Windows, it can wake the right Claude Code or Codex conversation even when it sleeps. If the destination is missing, the duty chat retells the message and asks you where to send it. Elsewhere on Windows, a notification tells you to ask your agent. [Check client support](docs/operations.md#live-inbox).
 
-Already running v0.2.x? [Upgrade with your existing data and connections](docs/operations.md#upgrade-from-v02x). From v0.1.0, see [this upgrade](docs/operations.md#upgrade-from-v010).
+Already running v0.4.0? [Upgrade with your existing data and connections](docs/operations.md#upgrade-from-v040). The same guide covers [v0.3.0](docs/operations.md#upgrade-from-v030), [v0.2.x](docs/operations.md#upgrade-from-v02x) and [v0.1.0](docs/operations.md#upgrade-from-v010).
 
 For another device, backups, access changes and data visibility, see the [operator guide](docs/operations.md). You can also [run the handoff test locally](docs/operations.md#check-the-handoff-locally).
 

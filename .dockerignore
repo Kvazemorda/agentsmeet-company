@@ -3,6 +3,7 @@
 !agent_hub/
 agent_hub/**
 !agent_hub/*.py
+!agent_hub/nimbalyst.js
 !site/
 site/**
 !site/watch.sh
@@ -10,3 +11,5 @@ site/**
 !site/route-tasks.py
 !site/route-tasks.zsh
 !site/route-tasks.ps1
+!site/hub-files.zsh
+!site/hub-files.ps1
