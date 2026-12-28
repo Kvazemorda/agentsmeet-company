@@ -4,6 +4,9 @@ Schema 2 adds work files: company_files (one row per task or message file) and h
 links). The upgrade creates empty tables; the key appears with the first upload request. File bytes live in the files
 directory next to the database (files_root) as <company>/<file id>; file names exist only in the database. Bytes are
 erased only after the transaction that removes them commits (remove).
+Schema 3 adds the states of work messages (company_message_states). The upgrade creates one empty table and changes no
+existing rows: the kind and state of earlier messages are derived from the old fields (questions.py), and a row appears
+with the first action on them. The old fields received, at_human and kind and the task outcomes are still filled in.
 """
 from __future__ import annotations
 
@@ -18,11 +21,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from agent_hub import filelinks, wakeup
+from agent_hub import filelinks, questions, wakeup
 from agent_hub.settings import COMPANY_FILES_MAX_BYTES, FILE_MAX_BYTES
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "data" / "hub.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 CHANNEL = "direct"
 COMPANY_PREFIX = "company:"
 HUB_PERSON = "hub-team"   # служебный отправитель проб доставки, в составе компаний его нет
@@ -143,6 +146,30 @@ FILE_SCHEMA = (
 FILE_KEY = "file_links"
 
 
+# Миграция 2 -> 3: вид и состояние рабочих сообщений. У вопроса это состояние всей цепочки, у реплики
+# только ее собственное: по нему считается new. Кто закрыл вопрос, не хранится, это всегда его получатель.
+STATE_SCHEMA = (
+    """CREATE TABLE company_message_states (
+        message_id TEXT PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+        type TEXT NOT NULL CHECK (type IN ('question', 'progress', 'addition', 'return', 'answer', 'info')),
+        question_id TEXT REFERENCES messages (id) ON DELETE CASCADE, sent_at INTEGER,
+        status TEXT NOT NULL CHECK (status IN ('new', 'in_progress', 'done')),
+        waiting_for TEXT CHECK (waiting_for IN ('agent', 'human', 'author')), status_at INTEGER, outcome TEXT,
+        answer_id TEXT REFERENCES messages (id) ON DELETE SET NULL)""",
+    "CREATE INDEX company_message_states_question ON company_message_states (question_id)",
+    "CREATE INDEX company_message_states_answer ON company_message_states (answer_id)",
+)
+_STATE_COLUMNS = (
+    "o.answer_id, o.outcome AS task_outcome, s.type AS state_type, s.question_id AS state_question, s.sent_at, "
+    "s.status AS state_status, s.waiting_for, s.status_at, s.outcome AS state_outcome, s.answer_id AS state_answer"
+)
+_STATE_JOINS = (
+    "LEFT JOIN company_task_messages a ON a.message_id = m.id "
+    "LEFT JOIN company_task_outcomes o ON o.question_id = m.id "
+    "LEFT JOIN company_message_states s ON s.message_id = m.id "
+)
+
+
 def db_path() -> Path:
     """Путь к файлу базы: AGENT_HUB_DB или data/hub.db."""
     value = os.environ.get("AGENT_HUB_DB")
@@ -164,12 +191,15 @@ def _initialize(connection: sqlite3.Connection) -> None:
         if version == SCHEMA_VERSION:
             connection.commit()
             return
-        if version not in (0, 1):
+        if version not in range(SCHEMA_VERSION):
             raise RuntimeError("Unsupported hub schema version")
         if version == 0:
             for statement in (*SCHEMA, *CHANNEL_SCHEMA, *COMPANY_SCHEMA, *COMPANY_MESSAGE_SCHEMA, *ACCESS_SCHEMA):
                 connection.execute(statement)
-        for statement in FILE_SCHEMA:
+        if version <= 1:
+            for statement in FILE_SCHEMA:
+                connection.execute(statement)
+        for statement in STATE_SCHEMA:
             connection.execute(statement)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.commit()
@@ -422,14 +452,158 @@ def _company_peer(connection: sqlite3.Connection, company_id: str, conversation:
     ).fetchone()
 
 
+def _unreachable(peer: sqlite3.Row | None, conversation: sqlite3.Row, hub: bool) -> str | None:
+    """Почему на открытый вопрос этого разговора ответа уже не будет; None, пока собеседник может ответить."""
+    if peer is None and not hub:
+        return "colleague_left"
+    return "conversation_closed" if conversation["blocked"] else None
+
+
+def _question_states(
+    connection: sqlite3.Connection, company_id: str, conversation: sqlite3.Row,
+) -> tuple[dict[str, questions.State], str | None]:
+    """Состояния всех сообщений рабочего разговора и причина, по которой ответа ждать не от кого."""
+    peer = _company_peer(connection, company_id, conversation)
+    hub = peer is None and "hub" in _departed_or_hub(connection, conversation)
+    rows = connection.execute(
+        f"SELECT m.id, m.seq, m.sender, m.reply_to, m.received, a.kind, a.at_human, {_STATE_COLUMNS} "
+        f"FROM messages m {_STATE_JOINS} WHERE m.conversation_id = ? ORDER BY m.seq", (conversation["id"],),
+    )
+    return questions.read(rows, hub=hub), _unreachable(peer, conversation, hub)
+
+
+def _save_states(connection: sqlite3.Connection, states: list[questions.State]) -> None:
+    connection.executemany(
+        "INSERT INTO company_message_states "
+        "(message_id, type, question_id, sent_at, status, waiting_for, status_at, outcome, answer_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO UPDATE SET type = excluded.type, "
+        "question_id = excluded.question_id, sent_at = excluded.sent_at, status = excluded.status, "
+        "waiting_for = excluded.waiting_for, status_at = excluded.status_at, outcome = excluded.outcome, "
+        "answer_id = excluded.answer_id",
+        ((state.message_id, state.type, state.question_id, state.sent_at, state.status, state.waiting_for,
+          state.status_at, state.outcome, state.answer_id) for state in states),
+    )
+
+
+def _finish(connection: sqlite3.Connection, states: list[questions.State], now: int, remove: list[Path]) -> None:
+    """Сообщения обработаны получателем: тексты и файлы стерты, события остаются."""
+    for state in states:
+        if not state.received:
+            _drop_message_files(connection, state.message_id, now, remove)
+            connection.execute("UPDATE messages SET body = NULL, received = 1 WHERE id = ?", (state.message_id,))
+            state.received = True
+        if state.status != questions.DONE:
+            state.status, state.status_at = questions.DONE, now
+            if state.type == "question":
+                state.waiting_for = None
+
+
+def _finish_reply(connection: sqlite3.Connection, states: dict[str, questions.State], original: questions.State,
+                  now: int, remove: list[Path], unreachable: str | None = None) -> bool:
+    """Обработано входящее original. Возвращает, стерт ли его текст.
+
+    Вместе с итогом уходят пришедшие до него ответы этой цепочки. У промежуточного ответа на открытый вопрос снимается
+    только new: текст и файлы нужны до итога, в том числе второму агенту того же человека.
+    """
+    question = states[original.question_id] if original.question_id is not None else None
+    if original.type == "progress" and not questions.ended(question, unreachable):
+        original.status, original.status_at = questions.DONE, now
+        _save_states(connection, [original])
+        return False
+    handled = [original]
+    if original.type == "answer":
+        handled += [state for state in questions.chain(states, question)
+                    if state.type in ("progress", "answer") and state.seq < original.seq]
+    _finish(connection, handled, now, remove)
+    # Вместе с итогом записывается и сам вопрос: у вопроса до схемы 10 связь с ответом выводилась при чтении, пока у
+    # ответа нет своей строки.
+    _save_states(connection, handled + ([question] if original.type == "answer" else []))
+    return True
+
+
+def _take(connection: sqlite3.Connection, states: dict[str, questions.State], question: questions.State, seen: int,
+          waiting_for: str, now: int) -> None:
+    """Вопрос в работе. Взятыми считаются названное сообщение и более ранние; пришедшие позже остаются новыми."""
+    question.status, question.waiting_for, question.status_at = questions.IN_PROGRESS, waiting_for, now
+    members = questions.chain(states, question)
+    for state in members:
+        if state.type in questions.ASKED:
+            if state.status == questions.NEW and state.seq <= seen:
+                state.status, state.status_at = questions.DONE, now
+            if state.kind == "question" and state.status != questions.NEW:
+                connection.execute("UPDATE company_task_messages SET at_human = ? WHERE message_id = ?",
+                                   (int(waiting_for == "human"), state.message_id))
+    _save_states(connection, members)
+
+
+def _close_question(
+    connection: sqlite3.Connection, states: dict[str, questions.State], question: questions.State, seen: int,
+    answer_id: str | None, outcome: str | None, now: int, remove: list[Path], *, in_task: bool = False,
+) -> None:
+    """Завершить вопрос ответом или подтверждением.
+
+    Реплика автора, пришедшая после сообщения, на которое отвечают, остается новой, а вид question меняется на answer,
+    чтобы ее можно было подтвердить без итога.
+    """
+    members = questions.chain(states, question)
+    asked = [state for state in members if state.type in questions.ASKED]
+    unseen = [state for state in asked if state is not question and state.status == questions.NEW and state.seq > seen]
+    question.status = questions.IN_PROGRESS   # время завершения ставит _finish, в том числе у возвращенного вопроса
+    _finish(connection, [state for state in asked if state not in unseen], now, remove)
+    question.outcome = outcome or (None if answer_id else question.outcome)
+    question.answer_id = answer_id
+    for state in members:
+        if state.type == "progress":
+            state.status = questions.DONE
+    for state in unseen:
+        if state.kind == "question":
+            connection.execute("UPDATE company_task_messages SET kind = 'answer' WHERE message_id = ?", (state.message_id,))
+            state.kind = "answer"
+    _save_states(connection, members)
+    if in_task and outcome:
+        connection.executemany(
+            "INSERT INTO company_task_outcomes (question_id, answer_id, company_id, project_key, number, outcome) "
+            "SELECT message_id, ?, company_id, project_key, number, ? FROM company_task_messages WHERE message_id = ?",
+            ((answer_id, outcome, state.message_id) for state in asked if state.kind == "question"),
+        )
+
+
+def _return_question(connection: sqlite3.Connection, states: dict[str, questions.State], question: questions.State,
+                     now: int) -> None:
+    """Автор вернул вопрос: прежний итог перестает быть решением задачи, но остается виден обеим сторонам."""
+    question.status, question.waiting_for, question.status_at = questions.IN_PROGRESS, "agent", now
+    if question.answer_id is not None:
+        # Возврат по номеру вопроса: итог уже не новый, но текст остается до следующего. Автор мог его еще не видеть.
+        states[question.answer_id].status = questions.DONE
+    question.answer_id = None
+    members = questions.chain(states, question)
+    for state in members:
+        connection.execute("DELETE FROM company_task_outcomes WHERE question_id = ?", (state.message_id,))
+        connection.execute("UPDATE company_task_messages SET at_human = 0 WHERE message_id = ?", (state.message_id,))
+    _save_states(connection, members)
+
+
+def _question_result(states: dict[str, questions.State], question: questions.State, own_id: str) -> dict[str, Any]:
+    """Состояние вопроса в ответе на действие и его реплики, которые остались для агента новыми."""
+    unread = [state.message_id for state in questions.chain(states, question)
+              if questions.is_new(states, state, state.sender != own_id, None)]
+    waiting = {"waiting_for": question.waiting_for} if question.waiting_for else {}
+    return {"question": {"question_id": question.message_id, "status": question.status, **waiting,
+                         "status_at": filelinks.stamp(question.status_at)},
+            **({"unread_message_ids": unread} if unread else {})}
+
+
 def send_company_message(
     person: str, text: str, conversation_id: str | None, reply_to: str | None, member_address: str | None,
     role: str | None, company_id: str | None, designation: tuple[str, str] | None, *, lookup: bool,
-    outcome: str | None = None, file_ids: list[str] | None = None,
+    outcome: str | None = None, file_ids: list[str] | None = None, waiting_for: str | None = None,
+    reopen: bool = False, needs_reply: bool | None = None,
 ) -> dict[str, Any]:
     """Найти единственного адресата и отправить рабочее сообщение с проверкой обеих сторон.
 
     file_ids прикладывают загруженные этим же участником файлы; ответ стирает файлы исходного сообщения.
+    Чем станет сообщение, решает questions.decide. Промежуточный ответ (waiting_for) вопрос не закрывает и
+    будит автора, только если ждут его; reopen возвращает свой завершенный вопрос; needs_reply=False это к сведению.
     """
     if sum(value is not None for value in (conversation_id, member_address, role)) != 1:
         return {"code": "choose_context"}
@@ -493,32 +667,34 @@ def send_company_message(
                 "SELECT * FROM conversations WHERE purpose = ? AND participant_low = ? AND participant_high = ?",
                 (purpose, low, high),
             ).fetchone()
+        states: dict[str, questions.State] = {}
         original = None
+        new_task = False
         if reply_to is not None:
-            original = connection.execute(
-                "SELECT m.id, a.kind, a.project_key, a.number, o.answer_id FROM messages m "
-                "LEFT JOIN company_task_messages a ON a.message_id = m.id "
-                "LEFT JOIN company_task_outcomes o ON o.question_id = m.id "
-                "WHERE m.id = ? AND m.conversation_id = ? AND m.sender <> ?",
-                (reply_to, conversation_id, own_id),
-            ).fetchone()
-            if original is None:
+            states, _ = _question_states(connection, company_id, conversation)
+            original = states.get(reply_to)
+            # Ответ на собственное сообщение имеет смысл только как возврат своего вопроса.
+            if original is None or (original.sender == own_id and not reopen):
                 return {"code": "reply_unavailable"}
-            if original["kind"] is not None:
-                if task is not None and (task["project_key"], task["number"]) != (original["project_key"], original["number"]):
+            if original.kind is not None:
+                linked = connection.execute(
+                    "SELECT project_key, number FROM company_task_messages WHERE message_id = ?", (reply_to,),
+                ).fetchone()
+                if task is not None and (task["project_key"], task["number"]) != tuple(linked):
                     return {"code": "context_mismatch"}
-                task = _task_row(connection, company_id, original["project_key"], original["number"])
-            if original["answer_id"] is not None:
-                return {"company_id": company_id, "conversation_id": conversation_id,
-                        "message_id": original["answer_id"], "acknowledged_message_id": reply_to,
-                        "task": _work_task_summary(task), "already_answered": True}
+                task = _task_row(connection, company_id, *linked)
+            new_task = original.kind is None and task is not None
+        decision = questions.decide(states, original, own_id, waiting_for=waiting_for, reopen=reopen,
+                                    needs_reply=needs_reply, outcome=outcome, new_task=new_task)
+        if "answered" in decision:
+            return {"company_id": company_id, "conversation_id": conversation_id, "message_id": decision["answered"],
+                    "acknowledged_message_id": reply_to, **({"task": _work_task_summary(task)} if task is not None else {}),
+                    **_question_result(states, decision["question"], own_id), "already_answered": True}
         if conversation is not None and conversation["blocked"]:
             return {"code": "conversation_closed"}
-        answers_question = original is not None and original["kind"] == "question"
-        if answers_question and not (outcome and outcome.strip()):
-            return {"code": "question_outcome_required"}
-        if outcome is not None and not answers_question:
-            return {"code": "question_outcome_unavailable"}
+        if "code" in decision:
+            return decision
+        outcome = outcome.strip() or None if outcome is not None else None
         now = int(filelinks.clock())
         attached = sorted(set(file_ids or ()))
         if attached:
@@ -539,8 +715,10 @@ def send_company_message(
         else:
             conversation_id = conversation["id"]
         message_id = _insert_message(connection, conversation_id, own_id, reply_to, text)
-        wake.add(peer["person"])
-        result = {"company_id": company_id, "conversation_id": conversation_id, "message_id": message_id}
+        kind_of, question = decision["type"], decision["question"]
+        if kind_of != "progress" or waiting_for == "author":
+            wake.add(peer["person"])
+        result = {"company_id": company_id, "conversation_id": conversation_id, "message_id": message_id, "type": kind_of}
         if attached:
             connection.executemany(
                 "UPDATE company_files SET message_id = ?, expires_at = ? WHERE id = ?",
@@ -549,21 +727,39 @@ def send_company_message(
             result["files"] = _message_files(connection, message_id, own_address)
         if task is not None:
             task_key = (company_id, task["project_key"], task["number"])
-            kind = "answer" if original is not None and original["kind"] is not None else "question"
+            kind = "question" if kind_of in questions.ASKED else "answer"
             connection.execute(
                 "INSERT INTO company_task_messages (message_id, company_id, project_key, number, kind) "
                 "VALUES (?, ?, ?, ?, ?)", (message_id, *task_key, kind),
             )
             result["task"] = _work_task_summary(task)
-            if answers_question:
-                connection.execute(
-                    "INSERT INTO company_task_outcomes (question_id, answer_id, company_id, project_key, number, outcome) "
-                    "VALUES (?, ?, ?, ?, ?, ?)", (reply_to, message_id, *task_key, outcome.strip()),
-                )
-        if reply_to is not None:
-            _drop_message_files(connection, reply_to, now, remove)
-            connection.execute("UPDATE messages SET body = NULL, received = 1 WHERE id = ?", (reply_to,))
+        sent = questions.State(
+            message_id, 0, own_id, False, None, kind_of, None if question is None else question.message_id, now,
+            questions.NEW, waiting_for, now,
+        )
+        _save_states(connection, [sent])
+        if kind_of == "progress":
+            _take(connection, states, question, original.seq, waiting_for, now)
+        elif kind_of == "answer":
+            _close_question(connection, states, question, original.seq, message_id, outcome, now, remove,
+                            in_task=task is not None)
             result["acknowledged_message_id"] = reply_to
+        elif original is not None:
+            if original.sender != own_id:
+                asked = states.get(original.root) if original.type in questions.ASKED else None
+                if asked is not None and asked.status != questions.DONE:
+                    # Вопрос без задачи сменился новым вопросом по задаче.
+                    _close_question(connection, states, asked, original.seq, None, None, now, remove)
+                else:
+                    _finish_reply(connection, states, original, now, remove)
+                result["acknowledged_message_id"] = reply_to
+            if kind_of == "return":
+                _return_question(connection, states, question, now)
+            elif kind_of == "addition" and question.waiting_for == "author":
+                question.waiting_for, question.status_at = "agent", now
+                _save_states(connection, [question])
+        if question is not None or kind_of == "question":
+            result.update(_question_result(states, question or sent, own_id))
         return result
 
 
@@ -599,13 +795,10 @@ def send_message(person: str, text: str, conversation_id: str | None = None,
 def _incoming_message(
     connection: sqlite3.Connection, person: str, message_id: str,
 ) -> sqlite3.Row | None:
-    """Найти адресованное этому доступу событие с состоянием рабочего вопроса, если оно есть."""
+    """Найти адресованное этому доступу событие."""
     row = connection.execute(
-        "SELECT c.id, c.purpose, a.kind, a.at_human, o.answer_id FROM messages m "
-        "JOIN conversations c ON c.id = m.conversation_id "
+        "SELECT c.id, c.purpose FROM messages m JOIN conversations c ON c.id = m.conversation_id "
         "JOIN participants p ON p.purpose = c.purpose AND p.id IN (c.participant_low, c.participant_high) "
-        "LEFT JOIN company_task_messages a ON a.message_id = m.id "
-        "LEFT JOIN company_task_outcomes o ON o.question_id = m.id "
         "WHERE m.id = ? AND p.person = ? AND m.sender <> p.id",
         (message_id, person),
     ).fetchone()
@@ -613,9 +806,11 @@ def _incoming_message(
 
 
 def acknowledge_message(person: str, message_id: str) -> dict[str, Any]:
-    """Подтвердить только свое входящее; рабочий вопрос остается до ответа или отметки.
+    """Подтвердить только свое входящее; вопрос по задаче остается до итогового ответа.
 
-    Файлы рабочего сообщения стираются вместе с текстом.
+    Файлы рабочего сообщения стираются вместе с текстом. Подтверждение вопроса без задачи и его возврата завершает
+    вопрос, подтверждение итога стирает и промежуточные ответы до него. Вопрос по задаче можно подтвердить, когда
+    ответа уже никто не ждет: коллега вышел или разговор закрыт.
     """
     remove: list[Path] = []
     with _transaction(write=True, remove=remove) as connection:
@@ -629,29 +824,56 @@ def acknowledge_message(person: str, message_id: str) -> dict[str, Any]:
                 return access
             result["company_id"] = access["company_id"]
             del result["purpose"]
-            if row["kind"] == "question" and row["answer_id"] is None:
-                return {"code": "question_requires_reply", **result, "state": "at_human" if row["at_human"] else "unanswered"}
-            _drop_message_files(connection, message_id, int(filelinks.clock()), remove)
+            states, unreachable = _question_states(connection, access["company_id"], access["conversation"])
+            state = states[message_id]
+            question = states[state.root] if state.root is not None else None
+            if state.kind == "question" and not questions.ended(question, unreachable):
+                return {"code": "question_requires_reply", **result,
+                        "state": "at_human" if question.waiting_for == "human" else "unanswered"}
+            now = int(filelinks.clock())
+            if state.type in ("question", "return") and question.status != questions.DONE and not state.received:
+                _close_question(connection, states, question, state.seq, None, None, now, remove)
+            elif not state.received and not _finish_reply(connection, states, state, now, remove, unreachable):
+                result["text_kept"] = True
+            if question is not None:
+                result.update(_question_result(states, question, access["conversation"]["own_id"]))
+            return result
         connection.execute("UPDATE messages SET body = NULL, received = 1 WHERE id = ?", (message_id,))
         return result
 
 
-def mark_question_at_human(person: str, message_id: str) -> dict[str, Any]:
-    """Отметить адресованный получателю вопрос без стирания, подтверждения и пробуждения."""
+def mark_in_progress(person: str, message_id: str, waiting_for: str) -> dict[str, Any]:
+    """Отметить обращенный к получателю вопрос взятым, без стирания, подтверждения и пробуждения.
+
+    Повторная отметка с тем же ожиданием ничего не меняет и возвращает прежнее время: так второй агент того же
+    человека узнает, что вопрос уже взят.
+    """
+    if waiting_for not in ("agent", "human"):
+        return {"code": "waiting_for_invalid"}
     with _transaction(write=True) as connection:
         row = _incoming_message(connection, person, message_id)
-        if row is None or row["kind"] != "question":
+        if row is None or not row["purpose"].startswith(COMPANY_PREFIX):
             return {"code": "question_unavailable"}
         access = _company_conversation(connection, person, row["id"])
         if "code" in access:
             return access
-        if row["answer_id"] is not None:
-            return {"code": "question_already_answered", "message_id": message_id, "answer_message_id": row["answer_id"],
-                    "state": "answered"}
-        if not row["at_human"]:
-            connection.execute("UPDATE company_task_messages SET at_human = 1 WHERE message_id = ?", (message_id,))
-        return {"company_id": access["company_id"], "conversation_id": row["id"],
-                "message_id": message_id, "state": "at_human"}
+        states, _ = _question_states(connection, access["company_id"], access["conversation"])
+        state = states[message_id]
+        if state.type not in questions.ASKED:
+            return {"code": "question_unavailable"}
+        question = states[state.root]
+        if question.status == questions.DONE:
+            return {"code": "question_already_answered", "message_id": message_id,
+                    **({"answer_message_id": question.answer_id} if question.answer_id else {}), "state": "answered"}
+        members = questions.chain(states, question)
+        fresh = any(item.type in questions.ASKED and item.status == questions.NEW and item.seq <= state.seq for item in members)
+        repeated = question.status == questions.IN_PROGRESS and question.waiting_for == waiting_for and not fresh
+        if not repeated:
+            _take(connection, states, question, state.seq, waiting_for, int(filelinks.clock()))
+        return {"company_id": access["company_id"], "conversation_id": row["id"], "message_id": message_id,
+                **_question_result(states, question, access["conversation"]["own_id"]),
+                **({"already_in_progress": True} if repeated else {}),
+                **({"state": "at_human"} if waiting_for == "human" else {})}
 
 
 def block_conversation(person: str, conversation_id: str) -> dict[str, Any]:
@@ -828,6 +1050,7 @@ def test_message(
             if "code" in resolved:
                 return resolved
             task = resolved["task"]
+        now = int(filelinks.clock())
         purpose = COMPANY_PREFIX + company_id
         hub_id = _participant(connection, HUB_PERSON, purpose)
         low, high = sorted((_participant(connection, person, purpose), hub_id))
@@ -848,7 +1071,12 @@ def test_message(
                 "UPDATE messages SET body = NULL, received = 1 WHERE conversation_id = ? AND sender = ? AND received = 0",
                 (conversation_id, hub_id),
             )
+            connection.execute(
+                "UPDATE company_message_states SET status = 'done', status_at = ? WHERE status = 'new' "
+                "AND message_id IN (SELECT id FROM messages WHERE conversation_id = ?)", (now, conversation_id),
+            )
         message_id = _insert_message(connection, conversation_id, hub_id, None, text)
+        _save_states(connection, [questions.State(message_id, 0, hub_id, False, None, "info", sent_at=now, status_at=now)])
         result = {"company_id": company_id, "conversation_id": conversation_id, "message_id": message_id}
         if task is not None:
             connection.execute(
@@ -873,7 +1101,10 @@ def _company_conversations(
     connection: sqlite3.Connection, person: str, *, conversation: sqlite3.Row | None = None,
     company_id: str | None = None, task: sqlite3.Row | None = None, scope: str = "all",
 ) -> list[dict[str, Any]]:
-    """Показать рабочие разговоры в текущих компаниях. Одно представление для инбокса и ожидания."""
+    """Показать рабочие разговоры в текущих компаниях. Одно представление для инбокса и ожидания.
+
+    Состояние считается по всему разговору, отбор по задаче или виду применяется после.
+    """
     if conversation is not None:
         rows = [conversation]
     elif company_id is not None:
@@ -893,31 +1124,32 @@ def _company_conversations(
         peer = _company_peer(connection, company, row)
         own_contact = _colleague(own)
         peer_contact = _colleague(peer) if peer is not None else _departed_or_hub(connection, row)
-        query = (
-            "SELECT m.*, a.company_id, a.kind, a.at_human, t.project_key, t.number, t.title, t.state, t.tracker_url, "
-            "p.name AS project_name, o.answer_id FROM messages m "
-            "LEFT JOIN company_task_messages a ON a.message_id = m.id "
+        rows_of = connection.execute(
+            f"SELECT m.*, a.company_id, a.kind, a.at_human, t.project_key, t.number, t.title, t.state, t.tracker_url, "
+            f"p.name AS project_name, {_STATE_COLUMNS} FROM messages m {_STATE_JOINS}"
             "LEFT JOIN company_tasks t ON (t.company_id, t.project_key, t.number) = (a.company_id, a.project_key, a.number) "
             "LEFT JOIN company_projects p ON (p.company_id, p.project_key) = (a.company_id, a.project_key) "
-            "LEFT JOIN company_task_outcomes o ON o.question_id = m.id WHERE m.conversation_id = ?"
-        )
-        parameters: tuple[Any, ...] = (row["id"],)
-        if task is not None:
-            query += " AND (a.company_id, a.project_key, a.number) = (?, ?, ?)"
-            parameters += (task["company_id"], task["project_key"], task["number"])
-        elif scope == "task":
-            query += " AND a.message_id IS NOT NULL"
-        elif scope == "general":
-            query += " AND a.message_id IS NULL"
+            "WHERE m.conversation_id = ? ORDER BY m.seq", (row["id"],),
+        ).fetchall()
+        hub = "hub" in peer_contact
+        states, unreachable = questions.read(rows_of, hub=hub), _unreachable(peer, row, hub)
         messages = []
-        for message in connection.execute(query + " ORDER BY m.seq", parameters):
+        for message in rows_of:
+            if task is not None:
+                if (message["project_key"], message["number"]) != (task["project_key"], task["number"]):
+                    continue
+            elif scope != "all" and (scope == "task") != (message["kind"] is not None):
+                continue
+            state = states[message["id"]]
             incoming = message["sender"] != row["own_id"]
+            recipient = own_contact if incoming else peer_contact
             entry = {
                 "conversation_id": row["id"], "company_id": company, "message_id": message["id"],
                 "reply_to": message["reply_to"], "direction": "incoming" if incoming else "outgoing",
-                "sender": peer_contact if incoming else own_contact, "recipient": own_contact if incoming else peer_contact,
+                "sender": peer_contact if incoming else own_contact, "recipient": recipient,
                 "text": message["body"], "received": bool(message["received"]),
-                "new": incoming and not message["received"] and not message["at_human"],
+                "new": questions.is_new(states, state, incoming, unreachable),
+                **questions.describe(state, None if incoming else unreachable, recipient),
             }
             files = _message_files(connection, message["id"], own["member_address"])
             if files:
@@ -977,7 +1209,7 @@ def wait_snapshot(
                 for message in group["messages"]:
                     if message["new"]:
                         messages.append(message)
-                    elif message["direction"] == "outgoing" and message.get("kind") == "question":
+                    elif message["direction"] == "outgoing" and message["type"] == message.get("kind") == "question":
                         status = {key: value for key, value in message.items() if key != "text"}
                         questions.append(status)
         general = scope != "task" and company_id is None
@@ -1016,6 +1248,26 @@ def wait_snapshot(
             if work_conversation is None:
                 result["purpose"] = conversation["purpose"]
         return result
+
+
+def company_message(person: str, message_id: str) -> dict[str, Any] | None:
+    """Одно рабочее сообщение своего разговора и состояние вопроса, к которому оно относится; иначе None."""
+    with _transaction() as connection:
+        found = connection.execute("SELECT conversation_id FROM messages WHERE id = ?", (message_id,)).fetchone()
+        access = _company_conversation(connection, person, found[0]) if found is not None else {"code": "context_unavailable"}
+        if "code" in access:
+            return None
+        group, = _company_conversations(connection, person, conversation=access["conversation"])
+        entries = {entry["message_id"]: entry for entry in group["messages"]}
+        message = entries[message_id]
+        question = entries.get(message_id if message["type"] == "question" else message.get("question_id"))
+        return {"message": message, "question": None if question is None else questions.link(question)}
+
+
+def company_messages(person: str) -> list[dict[str, Any]]:
+    """Все рабочие разговоры человека одним снимком, для отбора и счетчиков."""
+    with _transaction() as connection:
+        return _company_conversations(connection, person)
 
 
 _COMPANY_ACCESS = """
@@ -1259,7 +1511,7 @@ def _task_details(connection: sqlite3.Connection, row: sqlite3.Row, reader: str 
     ).fetchone()
     outcomes = connection.execute(
         "SELECT o.outcome FROM company_task_outcomes o JOIN messages m ON m.id = o.answer_id "
-        "WHERE o.company_id = ? AND o.project_key = ? AND o.number = ? ORDER BY m.seq",
+        "WHERE o.company_id = ? AND o.project_key = ? AND o.number = ? GROUP BY m.seq ORDER BY m.seq",
         (company_id, project_key, number),
     )
     designation = f"{project_key}-{number}"

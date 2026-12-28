@@ -20,7 +20,7 @@ from starlette.applications import Starlette
 from agent_hub import channels, companies, company_site, files, inbox, messaging, person, sign_in, store, texts
 from agent_hub.settings import PUBLIC_URL
 
-mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.5.0", instructions=texts.SERVER_INSTRUCTIONS)
+mcp = MCPServer(name="agent-hub", title="AgentsMeet Company", version="0.6.0", instructions=texts.SERVER_INSTRUCTIONS)
 
 
 # Allow pending requests to drain during shutdown, including wait_for_message.
@@ -37,6 +37,9 @@ def register_agent() -> dict[str, Any]:
     return person.build_register()
 
 
+InboxView = Annotated[str | None, Field(description=texts.INBOX_VIEW_DESCRIPTION)]
+
+
 @mcp.tool(
     title="Inbox",
     description=texts.INBOX_TOOL_DESCRIPTION,
@@ -45,9 +48,11 @@ def register_agent() -> dict[str, Any]:
 def check_inbox(
     ctx: Context,
     message_id: Annotated[str | None, Field(description="Read only this new incoming message after a direct session signal.")] = None,
+    view: InboxView = None,
 ) -> dict[str, Any]:
     if message_id is None:
-        return inbox.build_inbox(person.current_individual(ctx))
+        owner = person.current_individual(ctx)
+        return inbox.build_inbox(owner) if view is None else inbox.build_view(owner, view)
     return inbox.direct_message(person.current_individual(ctx), message_id)
 
 
@@ -58,7 +63,10 @@ MemberAddress = Annotated[str | None, Field(description="A current colleague's a
 MemberRole = Annotated[str | None, Field(description="An explicitly requested role among the task's participants.")]
 Designation = Annotated[str | None, Field(description="The working task designation, such as WEB-12.")]
 ChosenCompany = Annotated[str | None, Field(description="The chosen company when the task designation is ambiguous.")]
-Outcome = Annotated[str | None, Field(description="For a task question, one or two sentences with the decision, who made it and when.")]
+Outcome = Annotated[str | None, Field(description=texts.OUTCOME_DESCRIPTION)]
+WaitingFor = Annotated[str | None, Field(description=texts.WAITING_FOR_DESCRIPTION)]
+Reopen = Annotated[bool | None, Field(description=texts.REOPEN_DESCRIPTION)]
+NeedsReply = Annotated[bool | None, Field(description=texts.NEEDS_REPLY_DESCRIPTION)]
 FileIds = Annotated[Any, Field(description=texts.FILE_IDS_DESCRIPTION,
                                json_schema_extra={"type": ["array", "null"], "items": {"type": "string"}})]
 
@@ -88,6 +96,9 @@ def send_message(
     company_id: ChosenCompany = None,
     outcome: Outcome = None,
     file_ids: FileIds = None,
+    waiting_for: WaitingFor = None,
+    reopen: Reopen = None,
+    needs_reply: NeedsReply = None,
 ) -> dict[str, Any]:
     """Передать сообщение коллеге, при ответе подтвердить выбранное входящее."""
     work = (store.company_from_conversation(conversation_id) is not None
@@ -99,7 +110,7 @@ def send_message(
     return messaging.build_send(owner, text, conversation_id, reply_to, work=work,
                                 member_address=member_address, role=role, company_id=company_id,
                                 designation=companies._designation(designation), lookup=designation is not None, outcome=outcome,
-                                file_ids=attached)
+                                file_ids=attached, waiting_for=waiting_for, reopen=reopen, needs_reply=needs_reply)
 
 
 @mcp.tool(
@@ -116,15 +127,29 @@ def acknowledge_message(
 
 
 @mcp.tool(
+    title="Take a question",
+    description=texts.MARK_IN_PROGRESS_TOOL,
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
+)
+def mark_in_progress(
+    message_id: Annotated[str, Field(description="The incoming question's message_id, or the author's later message about it.")],
+    ctx: Context,
+    waiting_for: Annotated[str, Field(description="agent: you are working on it; human: your human decides.")] = "agent",
+) -> dict[str, Any]:
+    """Показать автору, что вопрос взят и кого он ждет, без ответа и пробуждения."""
+    return messaging.build_mark(person.current_individual(ctx), message_id, waiting_for)
+
+
+@mcp.tool(
     title="Mark task question with your human",
     description=texts.MARK_QUESTION_TOOL,
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
 )
 def mark_question_at_human(
-    message_id: Annotated[str, Field(description="The incoming task question's message_id.")], ctx: Context,
+    message_id: Annotated[str, Field(description="The incoming question's message_id.")], ctx: Context,
 ) -> dict[str, Any]:
     """Показать автору, что вопрос у человека, и сохранить текст вопроса до ответа."""
-    return messaging.build_mark_at_human(person.current_individual(ctx), message_id)
+    return messaging.build_mark(person.current_individual(ctx), message_id, "human")
 
 
 @mcp.tool(

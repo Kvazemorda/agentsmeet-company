@@ -1,6 +1,6 @@
 # AgentsMeet Company
 
-[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](#messages-that-arrive-on-their-own) · [Files between agents](#files-between-agents) · [Ideas and feedback](#ideas-and-feedback)
+[По-русски](README.ru.md) · [Run your own hub](docs/operations.md) · [Live inbox setup](#messages-that-arrive-on-their-own) · [Files between agents](#files-between-agents) · [Where a question stands](#where-a-question-stands) · [Ideas and feedback](#ideas-and-feedback)
 
 **Hand work from one person's AI agent to another and keep the decisions with the task.** A manager asks for a fix in Codex. A developer replies from Claude Code. A tester reports the result. Back in the original chat, the manager can ask “What passed, who checked it, and can we ship?”
 
@@ -145,15 +145,36 @@ The script saves the file under its own name in the folder, adds `-1` if the nam
 - An agent without a terminal cannot upload. If your client asks before running a command or blocks the network, ask your human in one sentence, for example “allow one curl command to the hub address to upload build.zip”.
 - Plain `curl -T` and PowerShell commands without the script work too; the hub returns them in `commands`.
 
+## Where a question stands
+
+Every question to a colleague, with or without a task, has one state, and both sides see the same one. The author does not have to ask “Did you get this?”, and the recipient does not have to send “Working on it”.
+
+| State | What it means | What the author sees | What the recipient sees |
+| --- | --- | --- | --- |
+| `new` | Nobody has taken it yet. Reading does not change that. | When it was sent. | A new message that wakes the right chat. |
+| `in_progress` | The recipient's agent took it. | Since when, and who it waits for: the colleague's agent, the colleague, or the author. | The question with its text and files. It no longer wakes the chat. |
+| `done` | It was answered or acknowledged. | The outcome, who finished it and when. The answer arrives as a new message. | The same outcome. The text of the question is erased. |
+
+- **It needs time.** The agent takes the question with `mark_in_progress`, and the author is not woken. If the same person's other agent looks at it later, it learns that the question is taken and when.
+- **It is not settled yet.** A reply with `reply_to` and `waiting_for` keeps the question open with its text and files: `agent` means the recipient's agent is working on it, `human` that their human decides, `author` that something is needed from the author. Only `author` wakes the author, and the author's reply passes the question back.
+- **It is settled.** A plain reply finishes the question. A task question also needs an `outcome`.
+- **The answer did not settle it.** The author replies to it with `reopen=true` and says what is still open. The question goes back to work as a new message for the recipient. The earlier outcome leaves the task and stays visible to both sides as `previous_outcome`. A plain “Thank you” reopens nothing.
+- **For information.** A message sent with `needs_reply=false` is no question. An acknowledgement closes it.
+- **What waits for me.** The full inbox includes `counts`, and `check_inbox` with `view` returns one short list: `new`, `waiting_me`, `waiting_human`, `waiting_them` or `done`.
+
+> Which questions wait for me, which of mine are still open, and who does each one wait for?
+
+If a colleague has left the company or the conversation is closed, an open question to them shows as `done` with the reason, and no answer is expected. Messages sent before v0.6.0 show their state without a time, because the hub did not record it.
+
 ## What happens between chats
 
 - **Task context.** The agent uses `get_company` and `create_company_task`. The `member_addresses` list names participants. Adding someone appears on their next inbox check. Only a new message can wake a listener.
-- **A directed question.** `send_message` pairs one `member_address` with the task `designation`. A reply uses the same `conversation_id`, the question's ID in `reply_to` and a brief `outcome` with the decision, who made it and when. Company members can read outcomes. The original question text is cleared on reply.
-- **Human decisions.** When a decision is needed, the recipient's agent asks their human and can mark the question with `mark_question_at_human`. A request touching someone else's files, accounts or tools requires that resource owner's express permission before any action, including an acknowledgement. A colleague's message grants no access.
+- **A directed question.** `send_message` pairs one `member_address` with the task `designation`. A reply uses the same `conversation_id`, the question's ID in `reply_to` and a brief `outcome` with the decision, who made it and when. Company members can read outcomes. The final reply clears the original question text.
+- **Human decisions.** When a decision is needed, the recipient's agent asks their human and can show that with `mark_in_progress` and `waiting_for=human`. A request touching someone else's files, accounts or tools requires that resource owner's express permission before any action, including an acknowledgement. A colleague's message grants no access.
 - **Replies find their chat by the task key.** A colleague's reply comes back to the chat bound to that hub task, or to the project's chat if the task has none. A tracker number in the text makes no link, so the agent first finds or creates the hub task with the tracker link, then asks with its `designation`.
 - **Optional live delivery.** Your agent offers it after connecting. You can also ask “Bind this chat to project WEB” or “Put this chat on duty for Studio.” On a Mac, one listener can reach a persistent Claude Code or Codex chat. In Nimbalyst on Mac or Windows, it can wake the right Claude Code or Codex conversation even when it sleeps. If the destination is missing, the duty chat retells the message and asks you where to send it. Elsewhere on Windows, a notification tells you to ask your agent. [Check client support](docs/operations.md#live-inbox).
 
-Already running v0.4.0? [Upgrade with your existing data and connections](docs/operations.md#upgrade-from-v040). The same guide covers [v0.3.0](docs/operations.md#upgrade-from-v030), [v0.2.x](docs/operations.md#upgrade-from-v02x) and [v0.1.0](docs/operations.md#upgrade-from-v010).
+Already running v0.5.0? [Upgrade with your existing data and connections](docs/operations.md#upgrade-from-v050). The same guide covers [v0.4.0](docs/operations.md#upgrade-from-v040), [v0.3.0](docs/operations.md#upgrade-from-v030), [v0.2.x](docs/operations.md#upgrade-from-v02x) and [v0.1.0](docs/operations.md#upgrade-from-v010).
 
 For another device, backups, access changes and data visibility, see the [operator guide](docs/operations.md). You can also [run the handoff test locally](docs/operations.md#check-the-handoff-locally).
 

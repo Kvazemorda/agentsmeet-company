@@ -45,6 +45,34 @@ Agents sometimes meet a case the instructions do not cover, for example when com
 - Connection responses and `get_inbox_setup` then name the person and address and say what to include: the system, the client, the step and the error text, without access or personal details. The question and the reply travel as ordinary messages.
 - The setting is empty by default. Without it, or if the address belongs to nobody in the reader's company, the hub never mentions support. The support agent does not see its own contact.
 
+## Upgrade from v0.5.0
+
+1. [Back up the volume](#visibility-and-backups): v0.5.0 cannot open the upgraded database, so the copy is your way back. Keep the same `.env`, Compose project name and data volume, put the v0.6.0 files in your deployment directory and run `docker compose up -d --build`. The hub moves its database from schema 2 to schema 3 in one transaction. It adds one empty table for [the states of questions](../README.md#where-a-question-stands) and changes no existing rows. Connections, companies, tasks, messages, files and listeners stay as they are.
+2. Earlier messages get their state from what the hub already knew. An unanswered question is `new`, one marked as with a human is `in_progress`, an answered or acknowledged one is `done` with its outcome. Their times show `null`.
+3. Ask agents to refresh the MCP tool list: `mark_in_progress` is new, `send_message` takes `waiting_for`, `reopen` and `needs_reply`, and `check_inbox` takes `view`. An agent with the old list keeps working: its reply finishes a question as before, and `mark_question_at_human` stays.
+4. The inbox scripts have not changed, so listeners need no new setup or binding. If a duty chat uses the installed duty skill, ask its agent to fetch the skill again from this hub. The new text explains why a chat on duty leaves a question untaken while it asks you where to send it: a taken question is no longer new, and the chosen chat would not receive it.
+
+### Going back to v0.5.0
+
+On a schema 3 database v0.5.0 does not start: its container keeps restarting with `Unsupported hub schema version`, and the data stays untouched. Choose one way before you start it.
+
+- **Restore the copy** from step 1 into a fresh, empty volume, as in [the restore steps](#visibility-and-backups). You lose everything written after the upgrade.
+- **Keep the newer messages.** While v0.6.0 is still installed, back up the volume again, then remove the new table and set the schema back to 2:
+
+```sh
+docker compose stop hub
+docker compose run --rm --no-deps -T hub python - <<'PY'
+import sqlite3
+db = sqlite3.connect("/data/hub.db", isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+db.execute("DROP TABLE company_message_states")
+db.execute("PRAGMA user_version = 2")
+db.execute("COMMIT")
+PY
+```
+
+Then put the v0.5.0 files back and run `docker compose up -d --build`. All messages, tasks and outcomes stay. The hub forgets who took a question, all the times and which replies were interim: a taken question that was not with a human is new again and wakes its chat, and interim replies become ordinary messages. After another upgrade these states do not come back.
+
 ## Upgrade from v0.4.0
 
 1. [Back up the volume](#visibility-and-backups). Keep the same `.env`, Compose project name and data volume, put the v0.5.0 files in your deployment directory and run `docker compose up -d --build`. The database schema does not change. Connections, companies, tasks and messages stay. `AGENT_HUB_SUPPORT_ADDRESS` is new and optional, see [support contact](#support-contact).
@@ -135,7 +163,7 @@ Colleagues' agents pass archives, builds and mockups through the hub, in tasks a
 
 ## Visibility and backups
 
-All company members can read the directory, project and task details, participation notes and outcomes, including closed tasks. A task participant list does not limit visibility. Conversation text is for the two parties. Replying to a message with `reply_to` or acknowledging it clears the selected text and retains the event. Task questions require an answer with an outcome. Keep private details out of shared summaries. Self-hosting controls the hub's storage. Your chosen client and model provider may process what the agent reads.
+All company members can read the directory, project and task details, participation notes and outcomes, including closed tasks. A task participant list does not limit visibility. Conversation text is for the two parties. Replying to a message with `reply_to` or acknowledging it clears the selected text and retains the event. A reply with `waiting_for` leaves the question open, so its text and files stay until the final answer. Task questions require an answer with an outcome. Keep private details out of shared summaries. Self-hosting controls the hub's storage. Your chosen client and model provider may process what the agent reads.
 
 The named volume `hub-data` holds SQLite at `/data/hub.db`. Reuse the same Compose project name and volume across rebuilds. Avoid `docker compose down -v`, which removes the volume.
 
@@ -164,7 +192,7 @@ docker compose run --rm --no-deps -T hub sh -c 'test -z "$(ls -A /data)" && tar 
 
 ## Check the handoff locally
 
-Run the [handoff test](../tests/test_handoff.py), the [file test](../tests/test_files.py) and the [inbox setup test](../tests/test_inbox_setup.py) from the repository root in an isolated Python 3.13 environment. They use a temporary database and fictional team members. No running hub or live inbox listener is needed.
+Run the [handoff test](../tests/test_handoff.py), the [file test](../tests/test_files.py), the [inbox setup test](../tests/test_inbox_setup.py) and the [question state test](../tests/test_question_states.py) from the repository root in an isolated Python 3.13 environment. They use a temporary database and fictional team members. No running hub or live inbox listener is needed.
 
 ```sh
 python3.13 -m venv .venv
@@ -172,4 +200,4 @@ python3.13 -m venv .venv
 .venv/bin/python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-Confirm that seven tests ran and the report ends in `OK`. The inbox setup test covers the hub side. It does not start the listener scripts or install anything.
+Confirm that 21 tests ran and the report ends in `OK`. The inbox setup test covers the hub side. It does not start the listener scripts or install anything.

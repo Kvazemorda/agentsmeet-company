@@ -118,10 +118,7 @@ def _found(snapshot: dict[str, Any], waited: float, conversation_id: str | None)
     parts, steps = [], []
     if messages:
         parts.append(texts.WAIT_NEW.format(count=len(messages)))
-        if any("task" in message for message in messages):
-            steps.append(texts.WAIT_TASK_NEXT_STEP)
-        else:
-            steps.append(texts.WAIT_NEXT_STEP)
+        steps.append(texts.incoming_next_step(messages))
     if channels:
         parts.append(texts.WAIT_NEW_CHANNEL)
         steps.append(texts.WAIT_CHANNEL_NEXT_STEP)

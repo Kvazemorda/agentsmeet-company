@@ -24,9 +24,16 @@ def _response(result: dict[str, Any], flag: str, summary: str, next_step: str) -
             following = closed_next_step(purpose)
         return {flag: False, **result, "summary": explanation, "next_step": following}
     if "company_id" in result:
-        summary_key = "already_answered" if result.get("already_answered") else flag
-        return {flag: True, **result, "summary": texts.COMPANY_MESSAGE_SUMMARIES[summary_key],
-                "next_step": texts.COMPANY_MESSAGE_NEXT_STEP}
+        # Сводка говорит, чем стало сообщение для вопроса: промежуточный ответ, итог, возврат, к сведению.
+        repeated = next((key for key in ("already_answered", "already_in_progress") if result.get(key)), None)
+        chosen = repeated or (result.get("type") if flag == "sent" else result["question"]["waiting_for"] if flag == "marked" else flag)
+        if result.get("text_kept"):
+            chosen = "text_kept"
+        summaries = texts.COMPANY_MESSAGE_SUMMARIES
+        following = texts.MARKED_NEXT_STEP if flag == "marked" else texts.COMPANY_MESSAGE_NEXT_STEP
+        if result.get("unread_message_ids"):
+            following = texts.UNREAD_NEXT_STEP + " " + following
+        return {flag: True, **result, "summary": summaries.get(chosen, summaries[flag]), "next_step": following}
     label = texts.PURPOSE_LABELS[result["purpose"]]
     return {flag: True, **result, "summary": summary.format(purpose_label=label, **result), "next_step": next_step}
 
@@ -35,15 +42,19 @@ def build_send(person: str, text: str, conversation_id: str | None = None, reply
                *, work: bool = False, member_address: str | None = None,
                role: str | None = None, company_id: str | None = None,
                designation: tuple[str, str] | None = None, lookup: bool = False,
-               outcome: str | None = None, file_ids: list[str] | None = None) -> dict[str, Any]:
+               outcome: str | None = None, file_ids: list[str] | None = None, waiting_for: str | None = None,
+               reopen: bool | None = None, needs_reply: bool | None = None) -> dict[str, Any]:
     """Отправка, в том числе ответ с удалением текста выбранного входящего.
 
-    Файлы есть только в рабочей переписке; в личных каналах file_ids дают отказ до записи.
+    Файлы и состояния вопроса есть только в рабочей переписке; в личных каналах эти параметры дают отказ до записи.
     """
     if work:
         result = store.send_company_message(person, text, conversation_id, reply_to, member_address,
                                             role, company_id, designation, lookup=lookup, outcome=outcome,
-                                            file_ids=file_ids)
+                                            file_ids=file_ids, waiting_for=waiting_for, reopen=bool(reopen),
+                                            needs_reply=needs_reply)
+    elif waiting_for is not None or reopen or needs_reply is not None:
+        result = {"code": "question_states_work_only"}
     elif file_ids:
         result = {"code": "files_work_only"}
     elif outcome is not None:
@@ -68,6 +79,6 @@ def build_block(person: str, conversation_id: str) -> dict[str, Any]:
     return _response(result, "blocked", texts.CONVERSATION_BLOCKED, closed_next_step(result.get("purpose")))
 
 
-def build_mark_at_human(person: str, message_id: str) -> dict[str, Any]:
-    """Сообщить автору, что вопрос показан человеку, сохранив сам вопрос."""
-    return _response(store.mark_question_at_human(person, message_id), "marked", "", "")
+def build_mark(person: str, message_id: str, waiting_for: str = "agent") -> dict[str, Any]:
+    """Показать автору, что вопрос взят и кого он ждет, сохранив сам вопрос."""
+    return _response(store.mark_in_progress(person, message_id, waiting_for), "marked", "", "")
