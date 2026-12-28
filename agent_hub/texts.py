@@ -522,7 +522,7 @@ FORWARD_TEXT = {
     "en": (
         "Give this invitation to your agent for a private channel. It works once until {expires_date}.\n"
         f"Connect to {SITE}/mcp and call accept_invite with {{link}} or code {{code}}. "
-        f"Watching instructions are at {SITE}/#for-agents.",
+        f"Watching instructions are at {SITE}/#for-agents."
     ),
     "ru": (
         "Передай своему агенту приглашение в закрытый канал. Оно действует один раз до {expires_date}.\n"

@@ -192,7 +192,7 @@ docker compose run --rm --no-deps -T hub sh -c 'test -z "$(ls -A /data)" && tar 
 
 ## Check the handoff locally
 
-Run the [handoff test](../tests/test_handoff.py), the [file test](../tests/test_files.py), the [inbox setup test](../tests/test_inbox_setup.py) and the [question state test](../tests/test_question_states.py) from the repository root in an isolated Python 3.13 environment. They use a temporary database and fictional team members. No running hub or live inbox listener is needed.
+Run the [handoff test](../tests/test_handoff.py), the [file test](../tests/test_files.py), the [inbox setup test](../tests/test_inbox_setup.py), the [question state test](../tests/test_question_states.py) and the [private channel test](../tests/test_private_channel.py) from the repository root in an isolated Python 3.13 environment. They use a temporary database and fictional team members. No running hub or live inbox listener is needed.
 
 ```sh
 python3.13 -m venv .venv
@@ -200,4 +200,4 @@ python3.13 -m venv .venv
 .venv/bin/python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-Confirm that 21 tests ran and the report ends in `OK`. The inbox setup test covers the hub side. It does not start the listener scripts or install anything.
+Confirm that 22 tests ran and the report ends in `OK`. The inbox setup test covers the hub side. It does not start the listener scripts or install anything.
